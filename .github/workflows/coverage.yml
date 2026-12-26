@@ -1,0 +1,49 @@
+name: coverage
+
+on:
+  workflow_run:
+    workflows: ["test"]
+    types: [completed]
+
+jobs:
+  upload:
+    name: Upload Coverage
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    # Skip fork runs so repository secrets are never exposed to untrusted workflow artifacts.
+    if: >
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Download coverage artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: coverage
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ github.event.workflow_run.id }}
+
+      - name: Resolve PR number (only for pull request runs)
+        id: resolve-pr
+        run: |
+          if [ "${{ github.event.workflow_run.event }}" = "pull_request" ]; then
+            echo "number=${{ github.event.workflow_run.pull_requests[0].number }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "number=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload coverage reports to Codecov
+        uses: codecov/codecov-action@v5
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: ./profile.cov
+          fail_ci_if_error: true
+          override_commit: ${{ github.event.workflow_run.head_sha }}
+          override_branch: ${{ github.event.workflow_run.head_branch }}
+          override_pr: ${{ steps.resolve-pr.outputs.number }}

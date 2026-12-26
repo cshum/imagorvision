@@ -1,6 +1,7 @@
 # imagorvision
 
 [![Test Status](https://github.com/cshum/imagorvision/workflows/test/badge.svg)](https://github.com/cshum/imagorvision/actions/workflows/test.yml)
+[![Codecov](https://img.shields.io/codecov/c/github/cshum/imagorvision)](https://codecov.io/gh/cshum/imagorvision)
 [![Docker Hub](https://img.shields.io/badge/docker-shumc/imagorvision-blue.svg)](https://hub.docker.com/r/shumc/imagorvision/)
 [![Docs](https://img.shields.io/badge/docs-docs.imagor.net-white)](https://docs.imagor.net/imagorvision)
 
