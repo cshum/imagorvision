@@ -7,7 +7,7 @@ test:
 	go clean -testcache && go test -race -coverprofile=profile.cov ./...
 
 dev: build
-	./bin/imagorvision -debug -imagor-unsafe -vision-face-detector
+	./bin/imagorvision -debug -imagor-unsafe
 
 help: build
 	./bin/imagorvision -h
@@ -20,6 +20,6 @@ docker-dev-build:
 
 docker-dev-run:
 	touch .env
-	docker run --rm -p 8000:8000 --env-file .env imagorvision:dev -debug -imagor-unsafe -vision-face-detector
+	docker run --rm -p 8000:8000 --env-file .env imagorvision:dev -debug -imagor-unsafe
 
 docker-dev: docker-dev-build docker-dev-run

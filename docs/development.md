@@ -11,7 +11,7 @@ Use this guide to build `imagorvision` locally, embed detectors in a custom Go s
 ```bash
 brew install vips onnxruntime pkg-config
 make build
-./bin/imagorvision -imagor-unsafe -vision-face-detector
+./bin/imagorvision -imagor-unsafe
 ```
 
 ### Linux (Docker)

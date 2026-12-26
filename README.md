@@ -15,10 +15,10 @@
 
 ## Quick start
 
-Start the server with the embedded YuNet face detector enabled:
+Start the server. The embedded YuNet face detector is enabled by default:
 
 ```bash
-docker run -p 8000:8000 shumc/imagorvision -imagor-unsafe -vision-face-detector
+docker run -p 8000:8000 shumc/imagorvision -imagor-unsafe
 ```
 
 Original image:
@@ -52,7 +52,7 @@ http://localhost:8000/unsafe/500x250/smart/filters:redact_oval()/https://raw.git
 
 ## Object detection
 
-Mount a directory containing any supported ONNX object model (YOLOX, YOLOv8, YOLOv9, YOLO11, YOLO12, YOLOv5, YOLOv10, RT-DETR, or D-FINE) and pass `-vision-object-model`. `imagorvision` detects the model architecture, input size, and default score threshold automatically:
+Mount a directory that contains any supported ONNX object model (YOLOX, YOLOv8, YOLOv9, YOLO11, YOLO12, YOLOv5, YOLOv10, RT-DETR, or D-FINE) and pass `-vision-object-model`. `imagorvision` detects the model architecture, input size, and default score threshold automatically. The embedded face detector stays enabled alongside `-vision-object-model` by default:
 
 ```bash
 docker run -p 8000:8000 \
@@ -60,11 +60,10 @@ docker run -p 8000:8000 \
   shumc/imagorvision \
   -imagor-unsafe \
   -vips-detector-probe-size 640 \
-  -vision-face-detector \
   -vision-object-model /models/yolo11n.onnx
 ```
 
-Combining `-vision-face-detector` and `-vision-object-model` merges face and object regions with distinct colors per class in `draw_detections()`:
+Face and object regions merge with distinct colors per class in `draw_detections()`. To run object detection without face detection, pass `-vision-face-detector=false` or set `VISION_FACE_DETECTOR=false`.
 
 | Face and object detections (`500x738/filters:draw_detections()`) |
 |---|
@@ -109,8 +108,8 @@ Flags specific to `imagorvision` and their environment variables are listed belo
 
 | Flag | Env var | Default | Description |
 |---|---|---|---|
-| `-vision-face-detector` | `VISION_FACE_DETECTOR` | `false` | Enable embedded YuNet face detection. |
-| `-vision-face-model` | `VISION_FACE_MODEL` | `""` | Custom YuNet ONNX file path. Setting this enables face detection. |
+| `-vision-face-detector` | `VISION_FACE_DETECTOR` | `true` | Enable ONNX YuNet face detection. Disable with `-vision-face-detector=false` (use `=` on the CLI for Go boolean flags) or `VISION_FACE_DETECTOR=false`. |
+| `-vision-face-model` | `VISION_FACE_MODEL` | `""` | Custom YuNet ONNX file path. Used when face detection is enabled (defaults to embedded YuNet; ignored when face detection is disabled). |
 | `-vision-face-score-threshold` | `VISION_FACE_SCORE_THRESHOLD` | `0.6` | Minimum face confidence score in `[0, 1]`. |
 | `-vision-face-iou-threshold` | `VISION_FACE_IOU_THRESHOLD` | `0.3` | Face NMS IoU threshold in `[0, 1]`. |
 | `-vision-object-model` | `VISION_OBJECT_MODEL` | `""` | Path to an ONNX object detection model. |

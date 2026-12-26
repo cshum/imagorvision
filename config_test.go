@@ -2,6 +2,9 @@ package imagorvision
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,23 +16,50 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func testVisionDetectors(t *testing.T, args ...string) []imagor.Detector {
+	t.Helper()
+	hasConfig := false
+	for _, arg := range args {
+		if arg == "-config" || strings.HasPrefix(arg, "-config=") || arg == "--config" || strings.HasPrefix(arg, "--config=") {
+			hasConfig = true
+			break
+		}
+	}
+	fullArgs := args
+	if !hasConfig {
+		fullArgs = append([]string{"-config", filepath.Join(t.TempDir(), "nonexistent.env")}, args...)
+	}
+	srv := config.CreateServer(fullArgs, vipsconfig.WithVips, WithVision)
+	app := srv.App.(*imagor.Imagor)
+	proc := app.Processors[0].(*vipsprocessor.Processor)
+	return proc.Detectors
+}
+
 func TestConfig(t *testing.T) {
-	t.Run("disabled by default", func(t *testing.T) {
-		srv := config.CreateServer([]string{}, vipsconfig.WithVips, WithVision)
-		app := srv.App.(*imagor.Imagor)
-		proc := app.Processors[0].(*vipsprocessor.Processor)
-		assert.Empty(t, proc.Detectors)
-	})
+	for _, key := range []string{
+		"VISION_FACE_DETECTOR",
+		"VISION_FACE_MODEL",
+		"VISION_FACE_SCORE_THRESHOLD",
+		"VISION_FACE_IOU_THRESHOLD",
+		"VISION_OBJECT_MODEL",
+		"VISION_OBJECT_TYPE",
+		"VISION_OBJECT_LABELS",
+		"VISION_OBJECT_INPUT_SIZE",
+		"VISION_OBJECT_SCORE_THRESHOLD",
+		"VISION_OBJECT_IOU_THRESHOLD",
+		"VISION_OBJECT_CLASSES",
+		"VISION_THREADS",
+		"VISION_CACHE_SIZE",
+		"VISION_CACHE_TTL",
+	} {
+		t.Setenv(key, "")
+	}
 
-	t.Run("face detector defaults", func(t *testing.T) {
-		srv := config.CreateServer([]string{
-			"-vision-face-detector",
-		}, vipsconfig.WithVips, WithVision)
-		app := srv.App.(*imagor.Imagor)
-		proc := app.Processors[0].(*vipsprocessor.Processor)
-		require.Len(t, proc.Detectors, 1)
+	t.Run("face detector enabled by default", func(t *testing.T) {
+		detectors := testVisionDetectors(t)
+		require.Len(t, detectors, 1)
 
-		d, ok := proc.Detectors[0].(*Detector)
+		d, ok := detectors[0].(*Detector)
 		require.True(t, ok)
 		assert.Equal(t, "", d.modelPath)
 		assert.Nil(t, d.modelBytes)
@@ -46,15 +76,11 @@ func TestConfig(t *testing.T) {
 		require.NoError(t, d.Shutdown(context.Background()))
 	})
 
-	t.Run("face model flag enables face detector automatically", func(t *testing.T) {
-		srv := config.CreateServer([]string{
-			"-vision-face-model", "/models/custom_yunet.onnx",
-		}, vipsconfig.WithVips, WithVision)
-		app := srv.App.(*imagor.Imagor)
-		proc := app.Processors[0].(*vipsprocessor.Processor)
-		require.Len(t, proc.Detectors, 1)
+	t.Run("face model flag overrides embedded YuNet by default", func(t *testing.T) {
+		detectors := testVisionDetectors(t, "-vision-face-model", "/models/custom_yunet.onnx")
+		require.Len(t, detectors, 1)
 
-		d, ok := proc.Detectors[0].(*Detector)
+		d, ok := detectors[0].(*Detector)
 		require.True(t, ok)
 		assert.Equal(t, "/models/custom_yunet.onnx", d.modelPath)
 		assert.Nil(t, d.modelBytes)
@@ -62,8 +88,108 @@ func TestConfig(t *testing.T) {
 		assert.True(t, ok)
 	})
 
+	t.Run("object model registers both face and object detectors by default", func(t *testing.T) {
+		detectors := testVisionDetectors(t, "-vision-object-model", "/models/dfine.onnx")
+		require.Len(t, detectors, 2)
+
+		faceDet, ok := detectors[0].(*Detector)
+		require.True(t, ok)
+		assert.Equal(t, "", faceDet.modelPath)
+		_, ok = faceDet.model.(*YuNetModel)
+		assert.True(t, ok)
+
+		objDet, ok := detectors[1].(*Detector)
+		require.True(t, ok)
+		assert.Equal(t, "/models/dfine.onnx", objDet.modelPath)
+		_, ok = objDet.model.(*ObjectModel)
+		assert.True(t, ok)
+	})
+
+	t.Run("face detector opt-out and precedence", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			args       []string
+			env        string
+			configFile string
+			wantFace   bool
+		}{
+			{
+				name: "CLI -vision-face-detector=false disables face detection",
+				args: []string{"-vision-face-detector=false"},
+			},
+			{
+				name: "CLI -vision-face-detector=0 disables face detection",
+				args: []string{"-vision-face-detector=0"},
+			},
+			{
+				name: "CLI -vision-face-detector=false ignores -vision-face-model",
+				args: []string{"-vision-face-detector=false", "-vision-face-model", "/models/custom.onnx"},
+			},
+			{
+				name: "env VISION_FACE_DETECTOR=false disables face detection",
+				env:  "false",
+			},
+			{
+				name: "env VISION_FACE_DETECTOR=0 disables face detection",
+				env:  "0",
+			},
+			{
+				name:     "CLI -vision-face-detector=true overrides env VISION_FACE_DETECTOR=false",
+				args:     []string{"-vision-face-detector=true"},
+				env:      "false",
+				wantFace: true,
+			},
+			{
+				name:     "bare CLI -vision-face-detector overrides env VISION_FACE_DETECTOR=false",
+				args:     []string{"-vision-face-detector"},
+				env:      "false",
+				wantFace: true,
+			},
+			{
+				name: "CLI -vision-face-detector=false overrides env VISION_FACE_DETECTOR=true",
+				args: []string{"-vision-face-detector=false"},
+				env:  "true",
+			},
+			{
+				name:       ".env false disables face detection",
+				configFile: "VISION_FACE_DETECTOR=false\n",
+			},
+			{
+				name:       "env true overrides .env false",
+				configFile: "VISION_FACE_DETECTOR=false\n",
+				env:        "true",
+				wantFace:   true,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if tc.env != "" {
+					t.Setenv("VISION_FACE_DETECTOR", tc.env)
+				}
+				args := append([]string(nil), tc.args...)
+				if tc.configFile != "" {
+					cfgPath := filepath.Join(t.TempDir(), ".env")
+					require.NoError(t, os.WriteFile(cfgPath, []byte(tc.configFile), 0o600))
+					args = append(args, "-config", cfgPath)
+				}
+
+				detectors := testVisionDetectors(t, args...)
+				if !tc.wantFace {
+					assert.Empty(t, detectors)
+					return
+				}
+				require.Len(t, detectors, 1)
+				d, ok := detectors[0].(*Detector)
+				require.True(t, ok)
+				_, ok = d.model.(*YuNetModel)
+				assert.True(t, ok)
+			})
+		}
+	})
+
 	t.Run("face and object flags wired", func(t *testing.T) {
-		srv := config.CreateServer([]string{
+		detectors := testVisionDetectors(t,
 			"-vision-face-detector",
 			"-vision-face-model", "/models/custom_yunet.onnx",
 			"-vision-face-score-threshold", "0.75",
@@ -77,12 +203,10 @@ func TestConfig(t *testing.T) {
 			"-vision-threads", "2",
 			"-vision-cache-size", "250",
 			"-vision-cache-ttl", "30m",
-		}, vipsconfig.WithVips, WithVision)
-		app := srv.App.(*imagor.Imagor)
-		proc := app.Processors[0].(*vipsprocessor.Processor)
-		require.Len(t, proc.Detectors, 2)
+		)
+		require.Len(t, detectors, 2)
 
-		faceDet, ok := proc.Detectors[0].(*Detector)
+		faceDet, ok := detectors[0].(*Detector)
 		require.True(t, ok)
 		assert.Equal(t, "/models/custom_yunet.onnx", faceDet.modelPath)
 		assert.Nil(t, faceDet.modelBytes)
@@ -93,7 +217,7 @@ func TestConfig(t *testing.T) {
 		assert.Equal(t, 0.75, faceModel.scoreThreshold)
 		assert.Equal(t, 0.25, faceModel.iouThreshold)
 
-		objDet, ok := proc.Detectors[1].(*Detector)
+		objDet, ok := detectors[1].(*Detector)
 		require.True(t, ok)
 		assert.Equal(t, "/models/dfine.onnx", objDet.modelPath)
 		assert.Equal(t, 2, objDet.intraOpThreads)
@@ -114,14 +238,13 @@ func TestConfig(t *testing.T) {
 	})
 
 	t.Run("object model defaults auto-select input size and per-architecture score threshold", func(t *testing.T) {
-		srv := config.CreateServer([]string{
+		detectors := testVisionDetectors(t,
+			"-vision-face-detector=false",
 			"-vision-object-model", "/models/dfine.onnx",
-		}, vipsconfig.WithVips, WithVision)
-		app := srv.App.(*imagor.Imagor)
-		proc := app.Processors[0].(*vipsprocessor.Processor)
-		require.Len(t, proc.Detectors, 1)
+		)
+		require.Len(t, detectors, 1)
 
-		objDet := proc.Detectors[0].(*Detector)
+		objDet := detectors[0].(*Detector)
 		objModel := objDet.model.(*ObjectModel)
 		assert.Equal(t, 640, objModel.inputSize)
 		assert.False(t, objModel.inputSizeConfigured)
@@ -156,14 +279,13 @@ func TestConfig(t *testing.T) {
 
 		for _, tc := range cases {
 			t.Run(tc.flagVal, func(t *testing.T) {
-				srv := config.CreateServer([]string{
+				detectors := testVisionDetectors(t,
+					"-vision-face-detector=false",
 					"-vision-object-model", "/models/model.onnx",
 					"-vision-object-type", tc.flagVal,
-				}, vipsconfig.WithVips, WithVision)
-				app := srv.App.(*imagor.Imagor)
-				proc := app.Processors[0].(*vipsprocessor.Processor)
-				require.Len(t, proc.Detectors, 1)
-				objDet := proc.Detectors[0].(*Detector)
+				)
+				require.Len(t, detectors, 1)
+				objDet := detectors[0].(*Detector)
 				objModel, ok := objDet.model.(*ObjectModel)
 				require.True(t, ok)
 				assert.Equal(t, tc.wantType, objModel.objectType)
@@ -172,15 +294,14 @@ func TestConfig(t *testing.T) {
 	})
 
 	t.Run("unknown object type fails fast at Startup before opening model file", func(t *testing.T) {
-		srv := config.CreateServer([]string{
+		detectors := testVisionDetectors(t,
+			"-vision-face-detector=false",
 			"-vision-object-model", "/nonexistent/does-not-exist.onnx",
 			"-vision-object-type", "bogus",
-		}, vipsconfig.WithVips, WithVision)
-		app := srv.App.(*imagor.Imagor)
-		proc := app.Processors[0].(*vipsprocessor.Processor)
-		require.Len(t, proc.Detectors, 1)
+		)
+		require.Len(t, detectors, 1)
 
-		err := proc.Detectors[0].Startup(context.Background())
+		err := detectors[0].Startup(context.Background())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "-vision-object-type")
 		assert.Contains(t, err.Error(), "bogus")

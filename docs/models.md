@@ -4,9 +4,9 @@
 
 ## Embedded YuNet face detector
 
-Pass `-vision-face-detector` to enable face detection using the embedded 227 KB `models/face_detection_yunet_2023mar.onnx` model. No external file download is needed.
+Face detection is enabled by default and uses the embedded 227 KB `models/face_detection_yunet_2023mar.onnx` model. No external file download is needed. To disable face detection, pass `-vision-face-detector=false` (use `=` on the CLI for Go boolean flags) or set `VISION_FACE_DETECTOR=false`.
 
-To load a different YuNet export, pass `-vision-face-model /path/to/yunet.onnx`. Setting `-vision-face-model` enables face detection automatically. Adjust sensitivity with `-vision-face-score-threshold` (default `0.6`) and `-vision-face-iou-threshold` (default `0.3`).
+To load a different YuNet export, pass `-vision-face-model /path/to/yunet.onnx`. If you disable face detection, `imagorvision` ignores `-vision-face-model`. Adjust sensitivity with `-vision-face-score-threshold` (default `0.6`) and `-vision-face-iou-threshold` (default `0.3`).
 
 ## Supported object detection architectures
 
@@ -27,7 +27,7 @@ Static YOLOX exports (such as `[1, 3549, 85]` at `416x416` or `[1, 8400, 85]` at
 
 ## Custom labels and class filtering
 
-By default, class IDs map to the 80 COCO labels (`person`, `bicycle`, `car`, through `toothbrush`).
+By default, class IDs map to the 80 COCO labels (`person`, `bicycle`, `car`, through `toothbrush`). Pass `-vision-face-detector=false` to disable the embedded face detector when you want object-only detections.
 
 To use custom classes (such as a license plate, logo, or product model), pass a plain text file with one class name per line:
 
@@ -36,6 +36,7 @@ docker run -p 8000:8000 \
   -v /path/to/models:/models:ro \
   shumc/imagorvision \
   -imagor-unsafe \
+  -vision-face-detector=false \
   -vision-object-model /models/custom.onnx \
   -vision-object-labels /models/labels.txt
 ```
@@ -47,6 +48,7 @@ docker run -p 8000:8000 \
   -v /path/to/models:/models:ro \
   shumc/imagorvision \
   -imagor-unsafe \
+  -vision-face-detector=false \
   -vision-object-model /models/yolo11n.onnx \
   -vision-object-classes person,dog,cat
 ```
