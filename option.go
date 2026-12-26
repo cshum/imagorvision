@@ -36,15 +36,6 @@ func WithThreads(n int) Option {
 	}
 }
 
-// WithInterOpThreads sets the ONNX Runtime inter-op thread count (default 1).
-func WithInterOpThreads(n int) Option {
-	return func(d *Detector) {
-		if n > 0 {
-			d.interOpThreads = n
-		}
-	}
-}
-
 // WithCacheSize sets the detection result cache size in entries (0 = disabled).
 func WithCacheSize(n int) Option {
 	return func(d *Detector) {
@@ -76,5 +67,13 @@ func WithLogger(logger *zap.Logger) Option {
 func WithDebug(debug bool) Option {
 	return func(d *Detector) {
 		d.debug = debug
+	}
+}
+
+func withInitError(err error) Option {
+	return func(d *Detector) {
+		if err != nil && d.initErr == nil {
+			d.initErr = err
+		}
 	}
 }

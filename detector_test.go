@@ -61,6 +61,12 @@ func TestDetectorLifecycle(t *testing.T) {
 		require.NoError(t, d.Shutdown(context.Background()))
 	})
 
+	t.Run("YuNetModel uses embedded default bytes automatically", func(t *testing.T) {
+		d := NewDetector(NewYuNetModel())
+		require.NoError(t, d.Startup(context.Background()))
+		require.NoError(t, d.Shutdown(context.Background()))
+	})
+
 	t.Run("model source options are last-option-wins", func(t *testing.T) {
 		d1 := NewDetector(NewYuNetModel(), WithModelBytes(defaultYuNetModel), WithModelPath("/nonexistent.onnx"))
 		assert.Equal(t, "/nonexistent.onnx", d1.modelPath)
@@ -78,14 +84,21 @@ func TestDetectorLifecycle(t *testing.T) {
 		assert.Error(t, d.Startup(context.Background()))
 	})
 
-	t.Run("missing model source fails startup", func(t *testing.T) {
-		d := NewDetector(NewYuNetModel())
+	t.Run("missing model source fails startup for models without embedded bytes", func(t *testing.T) {
+		d := NewDetector(NewObjectModel())
 		assert.Error(t, d.Startup(context.Background()))
 	})
 
 	t.Run("nil model fails startup", func(t *testing.T) {
 		d := NewDetector(nil, WithModelBytes(defaultYuNetModel))
 		assert.Error(t, d.Startup(context.Background()))
+	})
+
+	t.Run("overflowing cache size fails startup cleanly", func(t *testing.T) {
+		d := NewYuNetDetector(WithCacheSize(math.MaxInt))
+		err := d.Startup(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "cache size")
 	})
 }
 
@@ -106,6 +119,11 @@ func TestDetectorGuards(t *testing.T) {
 	assert.Empty(t, regions)
 
 	regions, err = d.Detect(context.Background(), "", imagor.NewBlobFromMemory(make([]byte, 10), 10, 10, 3))
+	assert.NoError(t, err)
+	assert.Empty(t, regions)
+
+	// Non-multiple extra trailing bytes are rejected.
+	regions, err = d.Detect(context.Background(), "", imagor.NewBlobFromMemory(make([]byte, 10*10*3+1), 10, 10, 3))
 	assert.NoError(t, err)
 	assert.Empty(t, regions)
 
@@ -143,6 +161,18 @@ func TestDetectorRealYuNetOnPeopleJPG(t *testing.T) {
 		assert.Greater(t, r.Right, r.Left)
 		assert.Greater(t, r.Bottom, r.Top)
 	}
+
+	t.Run("multi-frame stacked buffer detects frame 0", func(t *testing.T) {
+		frame0, w, h, bands, ok := blob.Memory()
+		require.True(t, ok)
+		stacked := make([]byte, len(frame0)*2)
+		copy(stacked, frame0)
+		multiFrameBlob := imagor.NewBlobFromMemory(stacked, w, h, bands)
+
+		got, err := d.Detect(context.Background(), "", multiFrameBlob)
+		require.NoError(t, err)
+		require.Equal(t, len(regions), len(got))
+	})
 }
 
 func TestDetectorCacheDebugAndConcurrency(t *testing.T) {
@@ -172,6 +202,7 @@ func TestDetectorCacheDebugAndConcurrency(t *testing.T) {
 	r1, err := d.Detect(context.Background(), "people.jpg", people)
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, len(r1), 2)
+	d.cache.Wait()
 
 	origLeft := r1[0].Left
 	r1[0].Left = 0.999
@@ -222,6 +253,7 @@ func TestDetectorCacheTTL(t *testing.T) {
 	r1, err := d.Detect(context.Background(), "ttl.jpg", people)
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, len(r1), 2)
+	d.cache.Wait()
 
 	// Immediately calling Detect with solid pixels returns cached faces.
 	rHit, err := d.Detect(context.Background(), "ttl.jpg", solid)
@@ -241,10 +273,17 @@ func TestSanitizeRegions(t *testing.T) {
 		{Left: math.NaN(), Top: 0.1, Right: 0.5, Bottom: 0.5, Score: 0.9, Name: "face"},
 		{Left: 0.5, Top: 0.1, Right: 0.5, Bottom: 0.5, Score: 0.9, Name: "face"},
 		{Left: 0.1, Top: 0.2, Right: 0.3, Bottom: 0.4, Score: math.Inf(1), Name: "face"},
+		{Left: 0.2, Top: 0.2, Right: 0.4, Bottom: 0.4, Score: math.MaxFloat64, Name: "face"},
 	}
 	out := sanitizeRegions(in)
-	require.Len(t, out, 2)
+	require.Len(t, out, 3)
 	assert.Equal(t, 0.0, out[0].Left)
 	assert.Equal(t, 1.0, out[0].Right)
 	assert.Equal(t, 0.0, out[1].Score)
+	assert.True(t, isFinite(out[2].Score))
+	assert.Equal(t, math.MaxFloat64, out[2].Score)
+
+	assert.Nil(t, sanitizeRegions([]imagor.DetectorRegion{
+		{Left: math.NaN(), Top: 0, Right: 1, Bottom: 1, Score: 0.5, Name: "face"},
+	}))
 }

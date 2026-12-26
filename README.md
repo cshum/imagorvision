@@ -40,7 +40,7 @@ Pass `-vision-face-model /path/to/yunet.onnx` to enable face detection with a cu
 
 ## Object detection (YOLO, RT-DETR, D-FINE)
 
-Pass `-vision-object-model` with a path to an ONNX object detection model. By default (`-vision-object-type auto`), `AutoObjectModel` inspects the model's input and output tensors at startup and selects the matching adapter:
+Pass `-vision-object-model` with a path to an ONNX object detection model. By default (`-vision-object-type auto`), `ObjectModel` inspects the model's input and output tensors at startup and selects the matching adapter:
 
 - **YOLOX**: top-left BGR `[0, 255]` letterboxing with pad value `114`, multi-stride grid decoding (`[1, N, 5+C]`), and class-aware NMS.
 - **YOLOv8 / YOLOv9 / YOLO11 / YOLO12**: centered RGB `[0, 1]` letterboxing, anchor-free decoding (`[1, 4+C, N]` or transposed `[1, N, 4+C]`), and class-aware NMS.
@@ -48,7 +48,7 @@ Pass `-vision-object-model` with a path to an ONNX object detection model. By de
 - **YOLOv10**: centered RGB `[0, 1]` letterboxing and end-to-end NMS-free decoding (`[1, N, 6]`).
 - **RT-DETR / D-FINE**: supports both official PyTorch `export_onnx.py` outputs (`labels`, `boxes`, `scores` with optional `orig_target_sizes` input) and Hugging Face / Optimum outputs (`logits`, `pred_boxes` with `pixel_values` input).
 
-Pass `-vision-object-type` to force a specific architecture (`auto`, `rtdetr`, `dfine`, `yolox`, `yolov8`, `yolov9`, `yolo11`, `yolo12`, `yolov5`, `yolov10`). Note: YOLOX models exported with dynamic output shapes must set `-vision-object-type yolox` (or `WithYOLOType(YOLOX)`) so YOLOX top-left BGR `[0, 255]` preprocessing is selected before inference.
+Pass `-vision-object-type` to force a specific architecture (`auto`, `rtdetr`, `dfine`, `yolox`, `yolov8`, `yolov9`, `yolo11`, `yolo12`, `yolov5`, `yolov10`). Note: YOLOX models exported with dynamic output shapes must set `-vision-object-type yolox` (or `WithObjectType(ObjectYOLOX)`) so YOLOX top-left BGR `[0, 255]` preprocessing is selected before inference.
 
 ```bash
 docker run -p 8000:8000 \
@@ -77,7 +77,7 @@ Flags specific to `imagorvision` and their environment variable equivalents are 
 | `-vision-object-type` | `VISION_OBJECT_TYPE` | `"auto"` | Object detection model type (`auto`, `rtdetr`, `dfine`, `yolox`, `yolov8`, `yolov9`, `yolo11`, `yolo12`, `yolov5`, `yolov10`). |
 | `-vision-object-labels` | `VISION_OBJECT_LABELS` | `""` | Path to a newline-delimited class labels file (defaults to COCO-80). |
 | `-vision-object-input-size` | `VISION_OBJECT_INPUT_SIZE` | `0` | Square input dimension in pixels (`0` auto-detects static model shape or defaults to `640`). |
-| `-vision-object-score-threshold` | `VISION_OBJECT_SCORE_THRESHOLD` | `0.5` | Minimum object confidence score in `[0, 1]`. |
+| `-vision-object-score-threshold` | `VISION_OBJECT_SCORE_THRESHOLD` | `-1` | Minimum object confidence score in `[0, 1]` (`-1` auto-selects `0.5` for RT-DETR/D-FINE, `0.25` for YOLO). |
 | `-vision-object-iou-threshold` | `VISION_OBJECT_IOU_THRESHOLD` | `0.45` | IoU threshold for YOLO object non-maximum suppression in `[0, 1]`. |
 | `-vision-object-classes` | `VISION_OBJECT_CLASSES` | `""` | Comma-separated class allowlist (case-insensitive). |
 | `-vision-threads` | `VISION_THREADS` | `1` | ONNX Runtime intra-op thread count per session. |
@@ -118,21 +118,20 @@ faceDetector := imagorvision.NewDetector(
 	imagorvision.NewYuNetModel(
 		imagorvision.WithYuNetScoreThreshold(0.6),
 	),
-	imagorvision.WithModelBytes(imagorvision.DefaultYuNetModelBytes()),
 	imagorvision.WithThreads(2),
 	imagorvision.WithCacheSize(500),
 )
 
 objectDetector := imagorvision.NewDetector(
-	imagorvision.NewYOLOModel(
-		imagorvision.WithYOLOScoreThreshold(0.25),
-		imagorvision.WithYOLOClasses("person", "car"),
+	imagorvision.NewObjectModel(
+		imagorvision.WithObjectScoreThreshold(0.25),
+		imagorvision.WithObjectClasses("person", "car"),
 	),
 	imagorvision.WithModelPath("/models/yolo11n.onnx"),
 )
 ```
 
-For default model settings, use the convenience constructors `imagorvision.NewYuNetDetector(...)`, `imagorvision.NewYOLODetector(modelPath, ...)`, and `imagorvision.NewRTDETRDetector(modelPath, ...)`. Use `imagorvision.NewAutoObjectModel(rtdetr, yolo)` to auto-detect between RT-DETR/D-FINE and YOLO at startup.
+For default model settings, use the convenience constructors `imagorvision.NewYuNetDetector(...)` and `imagorvision.NewObjectDetector(modelPath, ...)`. `ObjectModel` auto-detects between RT-DETR/D-FINE and YOLO variants at startup unless `WithObjectType(...)` is set.
 
 Implement the `imagorvision.Model` interface (and optionally `imagorvision.ModelConfigurator`) and pass it to `imagorvision.NewDetector` to integrate custom ONNX detection architectures without writing cgo code.
 

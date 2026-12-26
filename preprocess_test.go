@@ -9,10 +9,10 @@ import (
 )
 
 func TestPreprocessHelpers(t *testing.T) {
-	t.Run("pixelsToNCHW BGR with zero padding and RGBA", func(t *testing.T) {
+	t.Run("writeResizedNCHW 1:1 fast path BGR with zero padding and RGBA", func(t *testing.T) {
 		src := []byte{10, 20, 30, 255, 40, 50, 60, 128}
-		out := pixelsToNCHW(src, 2, 1, 4, 4, 2, true, 1.0)
-		require.Len(t, out, 3*4*2)
+		out := make([]float32, 3*4*2)
+		writeResizedNCHW(out, 4, 2, 0, 0, 2, 1, src, 2, 1, 4, true, 1.0)
 		plane := 4 * 2
 		assert.Equal(t, float32(30), out[0])
 		assert.Equal(t, float32(60), out[1])
@@ -24,16 +24,16 @@ func TestPreprocessHelpers(t *testing.T) {
 		assert.Equal(t, float32(40), out[2*plane+1])
 	})
 
-	t.Run("pixelsToNCHW RGB normalized", func(t *testing.T) {
+	t.Run("writeResizedNCHW 1:1 RGB normalized", func(t *testing.T) {
 		src := []byte{255, 0, 128}
-		out := pixelsToNCHW(src, 1, 1, 3, 1, 1, false, 1.0/255.0)
-		require.Len(t, out, 3)
+		out := make([]float32, 3)
+		writeResizedNCHW(out, 1, 1, 0, 0, 1, 1, src, 1, 1, 3, false, 1.0/255.0)
 		assert.InDelta(t, 1.0, out[0], 1e-6)
 		assert.InDelta(t, 0.0, out[1], 1e-6)
 		assert.InDelta(t, 128.0/255.0, out[2], 1e-6)
 	})
 
-	t.Run("resizeBilinearRGB preserves uniform color", func(t *testing.T) {
+	t.Run("writeResizedNCHW fused bilinear resize preserves uniform color", func(t *testing.T) {
 		src := make([]byte, 4*4*4)
 		for i := range 16 {
 			src[i*4+0] = 100
@@ -41,16 +41,17 @@ func TestPreprocessHelpers(t *testing.T) {
 			src[i*4+2] = 200
 			src[i*4+3] = 255
 		}
-		dst := resizeBilinearRGB(src, 4, 4, 4, 2, 2)
-		require.Len(t, dst, 2*2*3)
+		out := make([]float32, 3*2*2)
+		writeResizedNCHW(out, 2, 2, 0, 0, 2, 2, src, 4, 4, 4, false, 1.0)
+		plane := 4
 		for i := range 4 {
-			assert.Equal(t, byte(100), dst[i*3+0])
-			assert.Equal(t, byte(150), dst[i*3+1])
-			assert.Equal(t, byte(200), dst[i*3+2])
+			assert.InDelta(t, 100.0, out[i], 1e-4)
+			assert.InDelta(t, 150.0, out[plane+i], 1e-4)
+			assert.InDelta(t, 200.0, out[2*plane+i], 1e-4)
 		}
 	})
 
-	t.Run("pixelBufferLen rejects invalid and overflowing dimensions", func(t *testing.T) {
+	t.Run("pixelBufferLen and tensorBufferLen reject invalid and overflowing dimensions", func(t *testing.T) {
 		n, ok := pixelBufferLen(10, 20, 3)
 		assert.True(t, ok)
 		assert.Equal(t, 600, n)
@@ -60,6 +61,12 @@ func TestPreprocessHelpers(t *testing.T) {
 		_, ok = pixelBufferLen(10, 20, 2)
 		assert.False(t, ok)
 		_, ok = pixelBufferLen(math.MaxInt, 2, 3)
+		assert.False(t, ok)
+
+		tn, ok := tensorBufferLen(640, 640)
+		assert.True(t, ok)
+		assert.Equal(t, 3*640*640, tn)
+		_, ok = tensorBufferLen(math.MaxInt/3, 1)
 		assert.False(t, ok)
 	})
 
@@ -103,6 +110,37 @@ func TestPreprocessHelpers(t *testing.T) {
 				assert.InDelta(t, 1.0, out[di], 1e-6)
 				assert.InDelta(t, 128.0/255.0, out[plane+di], 1e-6)
 				assert.InDelta(t, 0.0, out[2*plane+di], 1e-6)
+			}
+		}
+	})
+
+	t.Run("letterboxToNCHW centered portrait fills left and right strips", func(t *testing.T) {
+		// 4x8 portrait RGB image filled with (50, 100, 150) -> fits into 4x4 as 2x4 centered (padLeft=1).
+		src := make([]byte, 4*8*3)
+		for i := 0; i < len(src); i += 3 {
+			src[i+0] = 50
+			src[i+1] = 100
+			src[i+2] = 150
+		}
+		out, meta := letterboxToNCHW(src, 4, 8, 3, 4, 4, yoloLetterbox)
+		require.Len(t, out, 3*4*4)
+		assert.Equal(t, 1.0, meta.PadLeft)
+		assert.Equal(t, 0.0, meta.PadTop)
+
+		plane := 16
+		pad := float32(114) / 255.0
+		for y := range 4 {
+			for _, x := range []int{0, 3} {
+				di := y*4 + x
+				assert.InDelta(t, pad, out[di], 1e-6)
+				assert.InDelta(t, pad, out[plane+di], 1e-6)
+				assert.InDelta(t, pad, out[2*plane+di], 1e-6)
+			}
+			for _, x := range []int{1, 2} {
+				di := y*4 + x
+				assert.InDelta(t, 50.0/255.0, out[di], 1e-5)
+				assert.InDelta(t, 100.0/255.0, out[plane+di], 1e-5)
+				assert.InDelta(t, 150.0/255.0, out[2*plane+di], 1e-5)
 			}
 		}
 	})

@@ -2,11 +2,11 @@ package imagorvision
 
 import (
 	"bufio"
+	"cmp"
 	"fmt"
 	"math"
 	"os"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/cshum/imagor"
@@ -27,20 +27,22 @@ type ModelConfigurator interface {
 	Configure(info SessionInfo) error
 }
 
+type defaultModelProvider interface {
+	defaultModelBytes() []byte
+}
+
 // PreprocessMeta records how the source pixel buffer was transformed into the
 // model input canvas so Decode can map boxes back to normalized [0, 1]
 // coordinates relative to the original image.
 type PreprocessMeta struct {
-	SrcWidth      int
-	SrcHeight     int
-	InputWidth    int
-	InputHeight   int
-	ScaleX        float64
-	ScaleY        float64
-	PadLeft       float64
-	PadTop        float64
-	BoxNormWidth  int
-	BoxNormHeight int
+	SrcWidth    int
+	SrcHeight   int
+	InputWidth  int
+	InputHeight int
+	ScaleX      float64
+	ScaleY      float64
+	PadLeft     float64
+	PadTop      float64
 }
 
 // Model defines the pure Go preprocessing and postprocessing logic for an ONNX
@@ -82,6 +84,14 @@ func pixelBufferLen(width, height, bands int) (int, bool) {
 	return pixels * bands, true
 }
 
+func tensorBufferLen(width, height int) (int, bool) {
+	total, ok := pixelBufferLen(width, height, 3)
+	if !ok || total > math.MaxInt/4 {
+		return 0, false
+	}
+	return total, true
+}
+
 func validatePixels(prefix string, pixels []byte, width, height, bands int) error {
 	expected, ok := pixelBufferLen(width, height, bands)
 	if !ok {
@@ -106,7 +116,7 @@ func normalizeRegion(left, top, right, bottom, score float64, name string) (imag
 	}
 	if !isFinite(score) {
 		score = 0
-	} else {
+	} else if math.Abs(score) <= math.MaxFloat64/10000 {
 		score = math.Round(score*10000) / 10000
 	}
 	return imagor.DetectorRegion{
@@ -117,6 +127,25 @@ func normalizeRegion(left, top, right, bottom, score float64, name string) (imag
 		Score:  score,
 		Name:   name,
 	}, true
+}
+
+func parseFloatClassID(v float32) (int, bool) {
+	f := float64(v)
+	if !isFinite(f) {
+		return 0, false
+	}
+	rounded := math.Round(f)
+	if rounded < 0 || rounded > float64(math.MaxInt32) {
+		return 0, false
+	}
+	return int(rounded), true
+}
+
+func parseInt64ClassID(v int64) (int, bool) {
+	if v < 0 || v > math.MaxInt32 {
+		return 0, false
+	}
+	return int(v), true
 }
 
 func findTensor(outputs []ort.Tensor, name string) (ort.Tensor, bool) {
@@ -185,8 +214,8 @@ func classAllowed(classes map[string]struct{}, name string) bool {
 }
 
 func sortRegionsByScore(regions []imagor.DetectorRegion) {
-	sort.SliceStable(regions, func(i, j int) bool {
-		return regions[i].Score > regions[j].Score
+	slices.SortStableFunc(regions, func(a, b imagor.DetectorRegion) int {
+		return cmp.Compare(b.Score, a.Score)
 	})
 }
 
@@ -209,22 +238,61 @@ func extract2DShape(prefix string, shape []int64) (int, int, error) {
 	return int(d1), int(d2), nil
 }
 
+type boxUnmapper struct {
+	padLeft float64
+	padTop  float64
+	invW    float64
+	invH    float64
+}
+
+func newBoxUnmapper(meta PreprocessMeta) boxUnmapper {
+	scaleX, scaleY := meta.ScaleX, meta.ScaleY
+	if scaleX <= 0 {
+		scaleX = 1
+	}
+	if scaleY <= 0 {
+		scaleY = 1
+	}
+	return boxUnmapper{
+		padLeft: meta.PadLeft,
+		padTop:  meta.PadTop,
+		invW:    1 / (scaleX * float64(meta.SrcWidth)),
+		invH:    1 / (scaleY * float64(meta.SrcHeight)),
+	}
+}
+
+func (u boxUnmapper) xyxy(x1, y1, x2, y2, score float64, name string) (imagor.DetectorRegion, bool) {
+	return normalizeRegion(
+		(x1-u.padLeft)*u.invW,
+		(y1-u.padTop)*u.invH,
+		(x2-u.padLeft)*u.invW,
+		(y2-u.padTop)*u.invH,
+		score,
+		name,
+	)
+}
+
+func (u boxUnmapper) cxcywh(cx, cy, bw, bh, score float64, name string) (imagor.DetectorRegion, bool) {
+	hw, hh := bw/2, bh/2
+	return u.xyxy(cx-hw, cy-hh, cx+hw, cy+hh, score, name)
+}
+
 type objectConfig struct {
 	inputSize           int
 	inputSizeConfigured bool
 	scoreThreshold      float64
+	scoreThresholdSet   bool
 	labels              []string
 	labelsFile          string
 	classes             map[string]struct{}
 	inputName           string
 }
 
-func newObjectConfig(scoreThreshold float64) objectConfig {
+func newObjectConfig() objectConfig {
 	return objectConfig{
-		inputSize:      640,
-		scoreThreshold: scoreThreshold,
-		labels:         slices.Clone(cocoLabels),
-		inputName:      "images",
+		inputSize: 640,
+		labels:    slices.Clone(cocoLabels),
+		inputName: "images",
 	}
 }
 
@@ -241,6 +309,7 @@ func (c *objectConfig) setInputSize(size int) {
 func (c *objectConfig) setScoreThreshold(threshold float64) {
 	if !math.IsNaN(threshold) && threshold >= 0 && threshold <= 1 {
 		c.scoreThreshold = threshold
+		c.scoreThresholdSet = true
 	}
 }
 
@@ -264,9 +333,34 @@ func (c *objectConfig) loadLabels() error {
 }
 
 func (c *objectConfig) configureInputSize(prefix string, info SessionInfo) error {
-	size, err := configureSquareInputSize(prefix, info, c.inputName, c.inputSizeConfigured, c.inputSize)
-	if err != nil {
-		return err
+	shapeIdx := slices.Index(info.InputNames, c.inputName)
+	if shapeIdx < 0 && len(info.InputShapes) > 0 {
+		shapeIdx = 0
+	}
+	size := c.effectiveInputSize()
+	if shapeIdx >= 0 && shapeIdx < len(info.InputShapes) && len(info.InputShapes[shapeIdx]) == 4 {
+		h, w := info.InputShapes[shapeIdx][2], info.InputShapes[shapeIdx][3]
+		if h > 0 && w > 0 {
+			if h != w {
+				return fmt.Errorf("%s: static non-square input shape %dx%d is not supported", prefix, w, h)
+			}
+			if w > int64(math.MaxInt) {
+				return fmt.Errorf("%s: static input size %d overflows int", prefix, w)
+			}
+			if _, ok := tensorBufferLen(int(w), int(h)); !ok {
+				return fmt.Errorf("%s: static input shape %dx%d exceeds tensor allocation limits", prefix, w, h)
+			}
+			if c.inputSizeConfigured {
+				if c.inputSize != int(w) {
+					return fmt.Errorf("%s: configured input size %d does not match model static input size %d", prefix, c.inputSize, w)
+				}
+			} else {
+				size = int(w)
+			}
+		}
+	}
+	if _, ok := tensorBufferLen(size, size); !ok {
+		return fmt.Errorf("%s: input size %d exceeds tensor allocation limits", prefix, size)
 	}
 	c.inputSize = size
 	return nil
@@ -292,27 +386,4 @@ func (c *objectConfig) matchClass(id int) (string, bool) {
 		return "", false
 	}
 	return name, true
-}
-
-func configureSquareInputSize(prefix string, info SessionInfo, inputName string, configured bool, currentSize int) (int, error) {
-	shapeIdx := slices.Index(info.InputNames, inputName)
-	if shapeIdx < 0 && len(info.InputShapes) > 0 {
-		shapeIdx = 0
-	}
-	if shapeIdx >= 0 && shapeIdx < len(info.InputShapes) && len(info.InputShapes[shapeIdx]) == 4 {
-		h, w := info.InputShapes[shapeIdx][2], info.InputShapes[shapeIdx][3]
-		if h > 0 && w > 0 {
-			if h != w {
-				return 0, fmt.Errorf("%s: static non-square input shape %dx%d is not supported", prefix, w, h)
-			}
-			if configured {
-				if currentSize != int(w) {
-					return 0, fmt.Errorf("%s: configured input size %d does not match model static input size %d", prefix, currentSize, w)
-				}
-			} else {
-				return int(w), nil
-			}
-		}
-	}
-	return currentSize, nil
 }

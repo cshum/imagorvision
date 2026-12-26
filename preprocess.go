@@ -2,69 +2,6 @@ package imagorvision
 
 import "math"
 
-// resizeBilinearRGB resizes a row-major sRGB(A) pixel buffer into a tightly
-// packed 3-channel RGB buffer of size dstW * dstH * 3 using bilinear
-// interpolation with half-pixel center alignment.
-func resizeBilinearRGB(src []byte, srcW, srcH, bands, dstW, dstH int) []byte {
-	dst := make([]byte, dstW*dstH*3)
-	scaleX := float64(srcW) / float64(dstW)
-	scaleY := float64(srcH) / float64(dstH)
-
-	for dy := range dstH {
-		sy := (float64(dy)+0.5)*scaleY - 0.5
-		if sy < 0 {
-			sy = 0
-		}
-		y0 := int(math.Floor(sy))
-		y1 := y0 + 1
-		if y0 >= srcH-1 {
-			y0 = srcH - 1
-			y1 = srcH - 1
-		}
-		wy := sy - float64(y0)
-		wy0 := 1.0 - wy
-
-		row0 := y0 * srcW * bands
-		row1 := y1 * srcW * bands
-		dstRow := dy * dstW * 3
-
-		for dx := range dstW {
-			sx := (float64(dx)+0.5)*scaleX - 0.5
-			if sx < 0 {
-				sx = 0
-			}
-			x0 := int(math.Floor(sx))
-			x1 := x0 + 1
-			if x0 >= srcW-1 {
-				x0 = srcW - 1
-				x1 = srcW - 1
-			}
-			wx := sx - float64(x0)
-			wx0 := 1.0 - wx
-
-			w00 := wy0 * wx0
-			w01 := wy0 * wx
-			w10 := wy * wx0
-			w11 := wy * wx
-
-			i00 := row0 + x0*bands
-			i01 := row0 + x1*bands
-			i10 := row1 + x0*bands
-			i11 := row1 + x1*bands
-			di := dstRow + dx*3
-
-			for c := range 3 {
-				v := float64(src[i00+c])*w00 +
-					float64(src[i01+c])*w01 +
-					float64(src[i10+c])*w10 +
-					float64(src[i11+c])*w11
-				dst[di+c] = byte(math.Round(v))
-			}
-		}
-	}
-	return dst
-}
-
 type letterboxSpec struct {
 	padVal   byte
 	centered bool
@@ -72,40 +9,155 @@ type letterboxSpec struct {
 	scale    float32
 }
 
-func writeNCHW(out []float32, dstW, dstH, padLeft, padTop int, src []byte, srcW, srcH, bands int, bgr bool, scale float32) {
-	plane := dstW * dstH
+func fillFloat32(s []float32, v float32) {
+	for i := range s {
+		s[i] = v
+	}
+}
+
+// fillNCHWPadding fills only the padding border strips around the active
+// [padLeft, padLeft+scaledW) x [padTop, padTop+scaledH) content rectangle.
+func fillNCHWPadding(out []float32, canvasW, canvasH, padLeft, padTop, scaledW, scaledH int, fill float32) {
+	if fill == 0 || (scaledW == canvasW && scaledH == canvasH) {
+		return
+	}
+	plane := canvasW * canvasH
+	bottomStart := (padTop + scaledH) * canvasW
+	rightStart := padLeft + scaledW
+	hasLeft := padLeft > 0
+	hasRight := rightStart < canvasW
+
+	for c := range 3 {
+		p := out[c*plane : (c+1)*plane]
+		if padTop > 0 {
+			fillFloat32(p[:padTop*canvasW], fill)
+		}
+		if bottomStart < plane {
+			fillFloat32(p[bottomStart:], fill)
+		}
+		if hasLeft || hasRight {
+			for y := padTop; y < padTop+scaledH; y++ {
+				row := p[y*canvasW : (y+1)*canvasW]
+				if hasLeft {
+					fillFloat32(row[:padLeft], fill)
+				}
+				if hasRight {
+					fillFloat32(row[rightStart:], fill)
+				}
+			}
+		}
+	}
+}
+
+// writeResizedNCHW fuses bilinear resize (half-pixel center aligned), RGB/BGR
+// channel ordering, scaling, and NCHW layout directly into out at (padLeft, padTop).
+func writeResizedNCHW(
+	out []float32,
+	canvasW, canvasH, padLeft, padTop, scaledW, scaledH int,
+	src []byte, srcW, srcH, bands int,
+	bgr bool, scale float32,
+) {
+	plane := canvasW * canvasH
+	p0 := out[:plane]
+	p1 := out[plane : 2*plane]
+	p2 := out[2*plane : 3*plane]
+
 	c0, c1, c2 := 0, 1, 2
 	if bgr {
 		c0, c1, c2 = 2, 1, 0
 	}
 
-	for y := range srcH {
-		srcRow := y * srcW * bands
-		dstRow := (y+padTop)*dstW + padLeft
-		for x := range srcW {
-			si := srcRow + x*bands
-			di := dstRow + x
-			out[di] = float32(src[si+c0]) * scale
-			out[plane+di] = float32(src[si+c1]) * scale
-			out[2*plane+di] = float32(src[si+c2]) * scale
+	if scaledW == srcW && scaledH == srcH {
+		srcStride := srcW * bands
+		for y := range srcH {
+			srcRow := src[y*srcStride:]
+			dstOff := (y+padTop)*canvasW + padLeft
+			r0 := p0[dstOff : dstOff+srcW]
+			r1 := p1[dstOff : dstOff+srcW]
+			r2 := p2[dstOff : dstOff+srcW]
+			for x, si := 0, 0; x < srcW; x, si = x+1, si+bands {
+				r0[x] = float32(srcRow[si+c0]) * scale
+				r1[x] = float32(srcRow[si+c1]) * scale
+				r2[x] = float32(srcRow[si+c2]) * scale
+			}
+		}
+		return
+	}
+
+	x0Off := make([]int, scaledW)
+	x1Off := make([]int, scaledW)
+	wx1 := make([]float32, scaledW)
+	scaleX := float64(srcW) / float64(scaledW)
+	scaleY := float64(srcH) / float64(scaledH)
+	maxX := srcW - 1
+	maxY := srcH - 1
+
+	for dx := range scaledW {
+		sx := (float64(dx)+0.5)*scaleX - 0.5
+		if sx < 0 {
+			sx = 0
+		}
+		x0 := int(sx)
+		x1 := x0 + 1
+		if x0 >= maxX {
+			x0 = maxX
+			x1 = maxX
+		} else {
+			wx1[dx] = float32(sx - float64(x0))
+		}
+		x0Off[dx] = x0 * bands
+		x1Off[dx] = x1 * bands
+	}
+
+	srcStride := srcW * bands
+	for dy := range scaledH {
+		sy := (float64(dy)+0.5)*scaleY - 0.5
+		if sy < 0 {
+			sy = 0
+		}
+		y0 := int(sy)
+		y1 := y0 + 1
+		var wy float32
+		if y0 >= maxY {
+			y0 = maxY
+			y1 = maxY
+		} else {
+			wy = float32(sy - float64(y0))
+		}
+		wy0 := (1 - wy) * scale
+		wy1 := wy * scale
+
+		row0 := src[y0*srcStride:]
+		row1 := src[y1*srcStride:]
+		dstOff := (dy+padTop)*canvasW + padLeft
+		r0 := p0[dstOff : dstOff+scaledW]
+		r1 := p1[dstOff : dstOff+scaledW]
+		r2 := p2[dstOff : dstOff+scaledW]
+
+		for dx := range scaledW {
+			wx := wx1[dx]
+			wx0 := 1 - wx
+			w00 := wy0 * wx0
+			w01 := wy0 * wx
+			w10 := wy1 * wx0
+			w11 := wy1 * wx
+
+			i0 := x0Off[dx]
+			i1 := x1Off[dx]
+
+			r0[dx] = float32(row0[i0+c0])*w00 + float32(row0[i1+c0])*w01 +
+				float32(row1[i0+c0])*w10 + float32(row1[i1+c0])*w11
+			r1[dx] = float32(row0[i0+c1])*w00 + float32(row0[i1+c1])*w01 +
+				float32(row1[i0+c1])*w10 + float32(row1[i1+c1])*w11
+			r2[dx] = float32(row0[i0+c2])*w00 + float32(row0[i1+c2])*w01 +
+				float32(row1[i0+c2])*w10 + float32(row1[i1+c2])*w11
 		}
 	}
 }
 
-// pixelsToNCHW converts row-major sRGB(A) pixels of size (srcW, srcH) into a
-// zero-padded NCHW float32 buffer of shape [1, 3, dstH, dstW], placed at the
-// top-left corner. If bgr is true, channels are written in B, G, R order;
-// otherwise R, G, B. Each pixel value is multiplied by scale (e.g. 1.0 for
-// [0, 255] or 1/255.0 for [0, 1]).
-func pixelsToNCHW(src []byte, srcW, srcH, bands, dstW, dstH int, bgr bool, scale float32) []float32 {
-	out := make([]float32, 3*dstW*dstH)
-	writeNCHW(out, dstW, dstH, 0, 0, src, srcW, srcH, bands, bgr, scale)
-	return out
-}
-
 // letterboxToNCHW resizes row-major sRGB(A) pixels preserving aspect ratio to
-// fit within (dstW, dstH), fills the remaining area according to spec, and
-// writes an NCHW float32 tensor of shape [1, 3, dstH, dstW].
+// fit within (dstW, dstH), fills padding strips according to spec, and writes
+// an NCHW float32 tensor of shape [1, 3, dstH, dstW].
 func letterboxToNCHW(src []byte, srcW, srcH, bands, dstW, dstH int, spec letterboxSpec) ([]float32, PreprocessMeta) {
 	r := math.Min(float64(dstW)/float64(srcW), float64(dstH)/float64(srcH))
 	scaledW := max(1, min(dstW, int(math.Round(float64(srcW)*r))))
@@ -117,20 +169,9 @@ func letterboxToNCHW(src []byte, srcW, srcH, bands, dstW, dstH int, spec letterb
 		padTop = (dstH - scaledH) / 2
 	}
 
-	resized := src
-	resizedBands := bands
-	if scaledW != srcW || scaledH != srcH {
-		resized = resizeBilinearRGB(src, srcW, srcH, bands, scaledW, scaledH)
-		resizedBands = 3
-	}
-
 	out := make([]float32, 3*dstW*dstH)
-	if fill := float32(spec.padVal) * spec.scale; fill != 0 {
-		for i := range out {
-			out[i] = fill
-		}
-	}
-	writeNCHW(out, dstW, dstH, padLeft, padTop, resized, scaledW, scaledH, resizedBands, spec.bgr, spec.scale)
+	fillNCHWPadding(out, dstW, dstH, padLeft, padTop, scaledW, scaledH, float32(spec.padVal)*spec.scale)
+	writeResizedNCHW(out, dstW, dstH, padLeft, padTop, scaledW, scaledH, src, srcW, srcH, bands, spec.bgr, spec.scale)
 
 	meta := PreprocessMeta{
 		SrcWidth:    srcW,

@@ -92,11 +92,21 @@ func NewYuNetModel(opts ...YuNetOption) *YuNetModel {
 	return m
 }
 
+func (*YuNetModel) defaultModelBytes() []byte {
+	return defaultYuNetModel
+}
+
 // Configure adapts YuNetModel to static input shapes declared by the ONNX model.
 func (m *YuNetModel) Configure(info SessionInfo) error {
 	if len(info.InputShapes) > 0 && len(info.InputShapes[0]) == 4 {
 		h, w := info.InputShapes[0][2], info.InputShapes[0][3]
 		if h > 0 && w > 0 {
+			if h > int64(math.MaxInt) || w > int64(math.MaxInt) {
+				return fmt.Errorf("yunet: static input shape %dx%d overflows int", w, h)
+			}
+			if _, ok := tensorBufferLen(int(w), int(h)); !ok {
+				return fmt.Errorf("yunet: static input shape %dx%d exceeds tensor allocation limits", w, h)
+			}
 			m.fixedHeight = int(h)
 			m.fixedWidth = int(w)
 		}
@@ -135,18 +145,20 @@ func (m *YuNetModel) Prepare(pixels []byte, width, height, bands int) ([]ort.Ten
 
 	canvasW, canvasH := m.fixedWidth, m.fixedHeight
 	if canvasW <= 0 || canvasH <= 0 {
+		if scaledW > math.MaxInt-31 || scaledH > math.MaxInt-31 {
+			return nil, PreprocessMeta{}, fmt.Errorf("yunet: input dimensions %dx%d overflow padded canvas", scaledW, scaledH)
+		}
 		canvasW = ((scaledW-1)/32 + 1) * 32
 		canvasH = ((scaledH-1)/32 + 1) * 32
 	}
 
-	src := pixels
-	srcBands := bands
-	if scaledW != width || scaledH != height {
-		src = resizeBilinearRGB(pixels, width, height, bands, scaledW, scaledH)
-		srcBands = 3
+	total, ok := tensorBufferLen(canvasW, canvasH)
+	if !ok {
+		return nil, PreprocessMeta{}, fmt.Errorf("yunet: input tensor dimensions %dx%d exceed allocation limits", canvasW, canvasH)
 	}
 
-	data := pixelsToNCHW(src, scaledW, scaledH, srcBands, canvasW, canvasH, true, 1.0)
+	data := make([]float32, total)
+	writeResizedNCHW(data, canvasW, canvasH, 0, 0, scaledW, scaledH, pixels, width, height, bands, true, 1.0)
 	meta := PreprocessMeta{
 		SrcWidth:    width,
 		SrcHeight:   height,
@@ -169,17 +181,9 @@ func (m *YuNetModel) Decode(outputs []ort.Tensor, meta PreprocessMeta) ([]imagor
 	if meta.SrcWidth <= 0 || meta.SrcHeight <= 0 || meta.InputWidth <= 0 || meta.InputHeight <= 0 {
 		return nil, errors.New("yunet: invalid preprocess metadata dimensions")
 	}
-	scaleX := meta.ScaleX
-	scaleY := meta.ScaleY
-	if scaleX <= 0 {
-		scaleX = 1
-	}
-	if scaleY <= 0 {
-		scaleY = 1
-	}
 
-	srcW := float64(meta.SrcWidth)
-	srcH := float64(meta.SrcHeight)
+	unmap := newBoxUnmapper(meta)
+	threshSq := m.scoreThreshold * m.scoreThreshold
 
 	var candidates []imagor.DetectorRegion
 	for _, head := range yunetHeads {
@@ -201,10 +205,17 @@ func (m *YuNetModel) Decode(outputs []ort.Tensor, meta PreprocessMeta) ([]imagor
 		for r := range rows {
 			for c := range cols {
 				idx := r*cols + c
-				clsScore := clamp01(float64(cls.Float32[idx]))
-				objScore := clamp01(float64(obj.Float32[idx]))
-				score := math.Sqrt(clsScore * objScore)
-				if math.IsNaN(score) || score < m.scoreThreshold {
+				rawCls := float64(cls.Float32[idx])
+				rawObj := float64(obj.Float32[idx])
+				if !isFinite(rawCls) || !isFinite(rawObj) {
+					continue
+				}
+				prod := clamp01(rawCls) * clamp01(rawObj)
+				if prod < threshSq {
+					continue
+				}
+				score := math.Sqrt(prod)
+				if score < m.scoreThreshold {
 					continue
 				}
 
@@ -214,12 +225,7 @@ func (m *YuNetModel) Decode(outputs []ort.Tensor, meta PreprocessMeta) ([]imagor
 				bw := math.Exp(float64(bbox.Float32[bOff+2])) * fStride
 				bh := math.Exp(float64(bbox.Float32[bOff+3])) * fStride
 
-				left := (cx - bw/2) / scaleX / srcW
-				top := (cy - bh/2) / scaleY / srcH
-				right := (cx + bw/2) / scaleX / srcW
-				bottom := (cy + bh/2) / scaleY / srcH
-
-				if region, ok := normalizeRegion(left, top, right, bottom, score, "face"); ok {
+				if region, ok := unmap.cxcywh(cx, cy, bw, bh, score, "face"); ok {
 					candidates = append(candidates, region)
 				}
 			}

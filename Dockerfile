@@ -10,8 +10,6 @@ FROM ${DEV_BASE_IMAGE} AS builder
 
 ARG TARGETARCH
 ARG ORT_VERSION=1.32.0
-ARG ENABLE_MAGICK=false
-ARG ENABLE_MOZJPEG=false
 
 COPY --from=golang-base /usr/local/go /usr/local/go
 
@@ -72,7 +70,6 @@ FROM native-base AS runtime
 LABEL maintainer="adrian@cshum.com"
 
 ARG ENABLE_MAGICK=false
-ARG ENABLE_MOZJPEG=false
 
 RUN DEBIAN_FRONTEND=noninteractive \
   apt-get update && \

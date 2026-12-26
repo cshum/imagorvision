@@ -76,6 +76,15 @@ func TestYuNetPrepare(t *testing.T) {
 		assert.InDelta(t, 0.5, meta.ScaleY, 1e-6)
 	})
 
+	t.Run("Configure rejects overflowing static input shape", func(t *testing.T) {
+		m := NewYuNetModel()
+		err := m.Configure(SessionInfo{
+			InputNames:  []string{"input"},
+			InputShapes: [][]int64{{1, 3, math.MaxInt64 / 2, math.MaxInt64 / 2}},
+		})
+		assert.Error(t, err)
+	})
+
 	t.Run("invalid inputs and threshold guards", func(t *testing.T) {
 		m := NewYuNetModel(
 			WithYuNetScoreThreshold(math.NaN()),
@@ -147,6 +156,14 @@ func TestYuNetDecode(t *testing.T) {
 	outs[0].Float32[2] = 0.95
 	outs[1].Float32[2] = 0.95
 	outs[2].Float32[2*4+0] = float32(math.NaN())
+
+	// +Inf logit candidate on stride 8 must be skipped, not clamped to 1.0
+	outs[0].Float32[3] = float32(math.Inf(1))
+	outs[1].Float32[3] = 0.95
+	outs[2].Float32[3*4+0] = 0.5
+	outs[2].Float32[3*4+1] = 0.5
+	outs[2].Float32[3*4+2] = 1.0
+	outs[2].Float32[3*4+3] = 1.0
 
 	regions, err := m.Decode(outs, meta)
 	require.NoError(t, err)

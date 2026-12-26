@@ -16,7 +16,6 @@ import (
 	"strings"
 
 	"github.com/cshum/imagor"
-	"github.com/cshum/imagorvision/ort"
 	"go.uber.org/zap"
 )
 
@@ -48,8 +47,8 @@ func WithVision(fs *flag.FlagSet, cb func() (*zap.Logger, bool)) imagor.Option {
 		"optional path to a newline-delimited class labels file (defaults to COCO-80)")
 	objectInputSize := fs.Int("vision-object-input-size", 0,
 		"square input size in pixels for the object detection model (0 auto-detects from model or defaults to 640)")
-	objectScoreThreshold := fs.Float64("vision-object-score-threshold", 0.5,
-		"minimum object detection confidence score in [0, 1]")
+	objectScoreThreshold := fs.Float64("vision-object-score-threshold", -1,
+		"minimum object detection confidence score in [0, 1] (-1 auto-selects 0.5 for RT-DETR/D-FINE, 0.25 for YOLO)")
 	objectIoUThreshold := fs.Float64("vision-object-iou-threshold", 0.45,
 		"intersection-over-union threshold for YOLO object NMS in [0, 1]")
 	objectClasses := fs.String("vision-object-classes", "",
@@ -81,106 +80,55 @@ func WithVision(fs *flag.FlagSet, cb func() (*zap.Logger, bool)) imagor.Option {
 		opts := append([]Option{}, sharedOpts...)
 		if *faceModel != "" {
 			opts = append(opts, WithModelPath(*faceModel))
-		} else {
-			opts = append(opts, WithModelBytes(defaultYuNetModel))
 		}
 		detectors = append(detectors, NewDetector(faceModelCfg, opts...))
 	}
 
 	if *objectModel != "" {
-		objModel := buildObjectModel(
-			*objectType,
-			*objectInputSize,
-			*objectScoreThreshold,
-			*objectIoUThreshold,
-			*objectLabels,
-			*objectClasses,
-		)
+		objType, err := parseObjectType(*objectType)
+		objOpts := []ObjectOption{
+			WithObjectType(objType),
+			WithObjectIoUThreshold(*objectIoUThreshold),
+		}
+		if *objectInputSize > 0 {
+			objOpts = append(objOpts, WithObjectInputSize(*objectInputSize))
+		}
+		if *objectScoreThreshold >= 0 {
+			objOpts = append(objOpts, WithObjectScoreThreshold(*objectScoreThreshold))
+		}
+		if *objectLabels != "" {
+			objOpts = append(objOpts, WithObjectLabelsFile(*objectLabels))
+		}
+		if *objectClasses != "" {
+			objOpts = append(objOpts, WithObjectClasses(*objectClasses))
+		}
 		opts := append([]Option{WithModelPath(*objectModel)}, sharedOpts...)
-		detectors = append(detectors, NewDetector(objModel, opts...))
+		if err != nil {
+			opts = append(opts, withInitError(err))
+		}
+		detectors = append(detectors, NewDetector(NewObjectModel(objOpts...), opts...))
 	}
 
 	return imagor.WithDetectors(detectors...)
 }
 
-func buildObjectModel(
-	rawType string,
-	inputSize int,
-	scoreThreshold float64,
-	iouThreshold float64,
-	labelsFile string,
-	classes string,
-) Model {
-	newRTDETR := func() *RTDETRModel {
-		opts := []RTDETROption{
-			WithRTDETRScoreThreshold(scoreThreshold),
-		}
-		if inputSize > 0 {
-			opts = append(opts, WithRTDETRInputSize(inputSize))
-		}
-		if labelsFile != "" {
-			opts = append(opts, WithRTDETRLabelsFile(labelsFile))
-		}
-		if classes != "" {
-			opts = append(opts, WithRTDETRClasses(classes))
-		}
-		return NewRTDETRModel(opts...)
-	}
-
-	newYOLO := func(t YOLOType) *YOLOModel {
-		opts := []YOLOOption{
-			WithYOLOType(t),
-			WithYOLOScoreThreshold(scoreThreshold),
-			WithYOLOIoUThreshold(iouThreshold),
-		}
-		if inputSize > 0 {
-			opts = append(opts, WithYOLOInputSize(inputSize))
-		}
-		if labelsFile != "" {
-			opts = append(opts, WithYOLOLabelsFile(labelsFile))
-		}
-		if classes != "" {
-			opts = append(opts, WithYOLOClasses(classes))
-		}
-		return NewYOLOModel(opts...)
-	}
-
-	switch strings.ToLower(strings.TrimSpace(rawType)) {
+func parseObjectType(raw string) (ObjectType, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", "auto":
-		return NewAutoObjectModel(newRTDETR(), newYOLO(YOLOAuto))
+		return ObjectAuto, nil
 	case "rtdetr", "dfine":
-		return newRTDETR()
+		return ObjectRTDETR, nil
 	case "yolox":
-		return newYOLO(YOLOX)
+		return ObjectYOLOX, nil
 	case "yolov8", "yolov9", "yolo11", "yolo12":
-		return newYOLO(YOLOv8)
+		return ObjectYOLOv8, nil
 	case "yolov5":
-		return newYOLO(YOLOv5)
+		return ObjectYOLOv5, nil
 	case "yolov10":
-		return newYOLO(YOLOv10)
+		return ObjectYOLOv10, nil
 	default:
-		return &invalidObjectModel{err: newInvalidObjectTypeError(rawType)}
+		return ObjectAuto, newInvalidObjectTypeError(raw)
 	}
-}
-
-type invalidObjectModel struct {
-	err error
-}
-
-func (m *invalidObjectModel) Configure(SessionInfo) error {
-	return m.err
-}
-
-func (m *invalidObjectModel) OutputNames() []string {
-	return nil
-}
-
-func (m *invalidObjectModel) Prepare([]byte, int, int, int) ([]ort.Tensor, PreprocessMeta, error) {
-	return nil, PreprocessMeta{}, m.err
-}
-
-func (m *invalidObjectModel) Decode([]ort.Tensor, PreprocessMeta) ([]imagor.DetectorRegion, error) {
-	return nil, m.err
 }
 
 func newInvalidObjectTypeError(raw string) error {

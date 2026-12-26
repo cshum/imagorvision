@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -25,9 +26,9 @@ type Detector struct {
 	modelPath      string
 	modelBytes     []byte
 	intraOpThreads int
-	interOpThreads int
 	cacheSize      int
 	cacheTTL       time.Duration
+	initErr        error
 	session        *ort.Session
 	cache          *ristretto.Cache[string, []imagor.DetectorRegion]
 	logger         *zap.Logger
@@ -40,7 +41,6 @@ func NewDetector(model Model, opts ...Option) *Detector {
 	d := &Detector{
 		model:          model,
 		intraOpThreads: 1,
-		interOpThreads: 1,
 		logger:         zap.NewNop(),
 	}
 	for _, opt := range opts {
@@ -54,34 +54,21 @@ func NewDetector(model Model, opts ...Option) *Detector {
 // NewYuNetDetector creates a face Detector backed by the embedded YuNet model
 // (models/face_detection_yunet_2023mar.onnx) with default YuNet parameters.
 // Pass WithModelPath to override the embedded model with an external file, or
-// use NewDetector(NewYuNetModel(...), WithModelBytes(DefaultYuNetModelBytes()), ...)
-// to customize model options.
+// use NewDetector(NewYuNetModel(...), ...) to customize model options.
 func NewYuNetDetector(opts ...Option) *Detector {
-	allOpts := make([]Option, 0, len(opts)+1)
-	allOpts = append(allOpts, WithModelBytes(defaultYuNetModel))
-	allOpts = append(allOpts, opts...)
-	return NewDetector(NewYuNetModel(), allOpts...)
+	return NewDetector(NewYuNetModel(), opts...)
 }
 
-// NewRTDETRDetector creates an object Detector for an RT-DETR or D-FINE ONNX
-// model with default RT-DETR parameters. Use NewDetector(NewRTDETRModel(...),
-// WithModelPath(modelPath), ...) to customize model options.
-func NewRTDETRDetector(modelPath string, opts ...Option) *Detector {
+// NewObjectDetector creates an object Detector for an ONNX model (RT-DETR,
+// D-FINE, YOLOX, YOLOv8/YOLOv9/YOLO11/YOLO12, YOLOv5, or YOLOv10) with
+// automatic architecture detection and default object parameters. Use
+// NewDetector(NewObjectModel(...), WithModelPath(modelPath), ...) to customize
+// model options.
+func NewObjectDetector(modelPath string, opts ...Option) *Detector {
 	allOpts := make([]Option, 0, len(opts)+1)
 	allOpts = append(allOpts, WithModelPath(modelPath))
 	allOpts = append(allOpts, opts...)
-	return NewDetector(NewRTDETRModel(), allOpts...)
-}
-
-// NewYOLODetector creates an object Detector for a YOLO ONNX model
-// (YOLOX, YOLOv8/YOLOv9/YOLO11/YOLO12, YOLOv5, or YOLOv10) with automatic
-// variant detection and default YOLO parameters. Use NewDetector(NewYOLOModel(...),
-// WithModelPath(modelPath), ...) to customize model options.
-func NewYOLODetector(modelPath string, opts ...Option) *Detector {
-	allOpts := make([]Option, 0, len(opts)+1)
-	allOpts = append(allOpts, WithModelPath(modelPath))
-	allOpts = append(allOpts, opts...)
-	return NewDetector(NewYOLOModel(), allOpts...)
+	return NewDetector(NewObjectModel(), allOpts...)
 }
 
 // Startup initializes the ONNX Runtime session and optional result cache.
@@ -93,11 +80,11 @@ func (d *Detector) Startup(_ context.Context) error {
 	if d.session != nil {
 		return nil
 	}
+	if d.initErr != nil {
+		return d.initErr
+	}
 	if d.model == nil {
 		return errors.New("imagorvision: model is nil")
-	}
-	if invalid, ok := d.model.(*invalidObjectModel); ok {
-		return invalid.err
 	}
 
 	sessOpts := ort.SessionOptions{
@@ -114,7 +101,11 @@ func (d *Detector) Startup(_ context.Context) error {
 	case len(d.modelBytes) > 0:
 		sess, err = ort.NewSessionFromBytes(d.modelBytes, sessOpts)
 	default:
-		return errors.New("imagorvision: neither model path nor model bytes configured")
+		if provider, ok := d.model.(defaultModelProvider); ok && len(provider.defaultModelBytes()) > 0 {
+			sess, err = ort.NewSessionFromBytes(provider.defaultModelBytes(), sessOpts)
+		} else {
+			return errors.New("imagorvision: neither model path nor model bytes configured")
+		}
 	}
 	if err != nil {
 		return err
@@ -135,6 +126,10 @@ func (d *Detector) Startup(_ context.Context) error {
 
 	var cache *ristretto.Cache[string, []imagor.DetectorRegion]
 	if d.cacheSize > 0 {
+		if int64(d.cacheSize) > math.MaxInt64/10 {
+			_ = sess.Close()
+			return fmt.Errorf("imagorvision: cache size %d exceeds maximum", d.cacheSize)
+		}
 		cache, err = ristretto.NewCache(&ristretto.Config[string, []imagor.DetectorRegion]{
 			NumCounters:        int64(d.cacheSize) * 10,
 			MaxCost:            int64(d.cacheSize),
@@ -152,7 +147,6 @@ func (d *Detector) Startup(_ context.Context) error {
 	d.logger.Debug("vision detector initialized",
 		zap.String("model_path", d.modelPath),
 		zap.Int("intra_op_threads", d.intraOpThreads),
-		zap.Int("inter_op_threads", d.interOpThreads),
 	)
 	return nil
 }
@@ -182,7 +176,7 @@ func (d *Detector) Detect(ctx context.Context, imagePath string, blob *imagor.Bl
 	}
 	buf, width, height, bands, ok := blob.Memory()
 	expectedLen, valid := pixelBufferLen(width, height, bands)
-	if !ok || !valid || len(buf) != expectedLen {
+	if !ok || !valid || len(buf) < expectedLen || len(buf)%expectedLen != 0 {
 		return nil, nil
 	}
 
@@ -211,7 +205,7 @@ func (d *Detector) Detect(ctx context.Context, imagePath string, blob *imagor.Bl
 		}
 	}
 
-	inputs, meta, err := d.model.Prepare(buf, width, height, bands)
+	inputs, meta, err := d.model.Prepare(buf[:expectedLen], width, height, bands)
 	if err != nil {
 		return nil, err
 	}
@@ -232,7 +226,6 @@ func (d *Detector) Detect(ctx context.Context, imagePath string, blob *imagor.Bl
 		} else {
 			d.cache.Set(imagePath, stored, 1)
 		}
-		d.cache.Wait()
 	}
 	return regions, nil
 }
@@ -241,11 +234,14 @@ func sanitizeRegions(raw []imagor.DetectorRegion) []imagor.DetectorRegion {
 	if len(raw) == 0 {
 		return nil
 	}
-	out := make([]imagor.DetectorRegion, 0, len(raw))
+	out := raw[:0]
 	for _, r := range raw {
 		if region, ok := normalizeRegion(r.Left, r.Top, r.Right, r.Bottom, r.Score, r.Name); ok {
 			out = append(out, region)
 		}
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }

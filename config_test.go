@@ -32,7 +32,7 @@ func TestConfig(t *testing.T) {
 		d, ok := proc.Detectors[0].(*Detector)
 		require.True(t, ok)
 		assert.Equal(t, "", d.modelPath)
-		assert.NotEmpty(t, d.modelBytes)
+		assert.Nil(t, d.modelBytes)
 		assert.Equal(t, 1, d.intraOpThreads)
 		assert.Equal(t, 0, d.cacheSize)
 		assert.Equal(t, time.Duration(0), d.cacheTTL)
@@ -41,6 +41,9 @@ func TestConfig(t *testing.T) {
 		require.True(t, ok)
 		assert.Equal(t, 0.6, m.scoreThreshold)
 		assert.Equal(t, 0.3, m.iouThreshold)
+
+		require.NoError(t, d.Startup(context.Background()))
+		require.NoError(t, d.Shutdown(context.Background()))
 	})
 
 	t.Run("face model flag enables face detector automatically", func(t *testing.T) {
@@ -96,28 +99,21 @@ func TestConfig(t *testing.T) {
 		assert.Equal(t, 2, objDet.intraOpThreads)
 		assert.Equal(t, 250, objDet.cacheSize)
 		assert.Equal(t, 30*time.Minute, objDet.cacheTTL)
-		autoModel, ok := objDet.model.(*AutoObjectModel)
+		objModel, ok := objDet.model.(*ObjectModel)
 		require.True(t, ok)
-		assert.Equal(t, "/models/labels.txt", autoModel.rtdetr.labelsFile)
-		assert.Equal(t, 512, autoModel.rtdetr.inputSize)
-		assert.True(t, autoModel.rtdetr.inputSizeConfigured)
-		assert.Equal(t, 0.45, autoModel.rtdetr.scoreThreshold)
-		assert.Contains(t, autoModel.rtdetr.classes, "person")
-		assert.Contains(t, autoModel.rtdetr.classes, "car")
-		assert.Len(t, autoModel.rtdetr.classes, 2)
-
-		assert.Equal(t, YOLOAuto, autoModel.yolo.yoloType)
-		assert.Equal(t, "/models/labels.txt", autoModel.yolo.labelsFile)
-		assert.Equal(t, 512, autoModel.yolo.inputSize)
-		assert.True(t, autoModel.yolo.inputSizeConfigured)
-		assert.Equal(t, 0.45, autoModel.yolo.scoreThreshold)
-		assert.Equal(t, 0.35, autoModel.yolo.iouThreshold)
-		assert.Contains(t, autoModel.yolo.classes, "person")
-		assert.Contains(t, autoModel.yolo.classes, "car")
-		assert.Len(t, autoModel.yolo.classes, 2)
+		assert.Equal(t, ObjectAuto, objModel.objectType)
+		assert.Equal(t, "/models/labels.txt", objModel.labelsFile)
+		assert.Equal(t, 512, objModel.inputSize)
+		assert.True(t, objModel.inputSizeConfigured)
+		assert.True(t, objModel.scoreThresholdSet)
+		assert.Equal(t, 0.45, objModel.scoreThreshold)
+		assert.Equal(t, 0.35, objModel.iouThreshold)
+		assert.Contains(t, objModel.classes, "person")
+		assert.Contains(t, objModel.classes, "car")
+		assert.Len(t, objModel.classes, 2)
 	})
 
-	t.Run("object model omits explicit input size by default for static shape auto-adoption", func(t *testing.T) {
+	t.Run("object model defaults auto-select input size and per-architecture score threshold", func(t *testing.T) {
 		srv := config.CreateServer([]string{
 			"-vision-object-model", "/models/dfine.onnx",
 		}, vipsconfig.WithVips, WithVision)
@@ -126,30 +122,36 @@ func TestConfig(t *testing.T) {
 		require.Len(t, proc.Detectors, 1)
 
 		objDet := proc.Detectors[0].(*Detector)
-		autoModel := objDet.model.(*AutoObjectModel)
-		assert.Equal(t, 640, autoModel.rtdetr.inputSize)
-		assert.False(t, autoModel.rtdetr.inputSizeConfigured)
-		assert.Equal(t, 0.5, autoModel.rtdetr.scoreThreshold)
-		assert.Equal(t, 640, autoModel.yolo.inputSize)
-		assert.False(t, autoModel.yolo.inputSizeConfigured)
-		assert.Equal(t, 0.5, autoModel.yolo.scoreThreshold)
-		assert.Equal(t, 0.45, autoModel.yolo.iouThreshold)
+		objModel := objDet.model.(*ObjectModel)
+		assert.Equal(t, 640, objModel.inputSize)
+		assert.False(t, objModel.inputSizeConfigured)
+		assert.False(t, objModel.scoreThresholdSet)
+		assert.Equal(t, 0.25, objModel.effectiveScoreThreshold())
+		assert.Equal(t, 0.45, objModel.iouThreshold)
+
+		require.NoError(t, objModel.Configure(SessionInfo{
+			InputNames:  []string{"images", "orig_target_sizes"},
+			InputShapes: [][]int64{{1, 3, 640, 640}, {1, 2}},
+			OutputNames: []string{"labels", "boxes", "scores"},
+		}))
+		assert.Equal(t, 0.5, objModel.effectiveScoreThreshold())
 	})
 
-	t.Run("explicit object types select the matching model adapter", func(t *testing.T) {
+	t.Run("explicit object types select the matching ObjectType", func(t *testing.T) {
 		cases := []struct {
 			flagVal  string
-			wantYOLO *YOLOType
+			wantType ObjectType
 		}{
-			{flagVal: "rtdetr"},
-			{flagVal: "dfine"},
-			{flagVal: "yolox", wantYOLO: ptrYOLOType(YOLOX)},
-			{flagVal: "yolov8", wantYOLO: ptrYOLOType(YOLOv8)},
-			{flagVal: "yolov9", wantYOLO: ptrYOLOType(YOLOv8)},
-			{flagVal: "yolo11", wantYOLO: ptrYOLOType(YOLOv8)},
-			{flagVal: "yolo12", wantYOLO: ptrYOLOType(YOLOv8)},
-			{flagVal: "yolov5", wantYOLO: ptrYOLOType(YOLOv5)},
-			{flagVal: "yolov10", wantYOLO: ptrYOLOType(YOLOv10)},
+			{flagVal: "auto", wantType: ObjectAuto},
+			{flagVal: "rtdetr", wantType: ObjectRTDETR},
+			{flagVal: "dfine", wantType: ObjectRTDETR},
+			{flagVal: "yolox", wantType: ObjectYOLOX},
+			{flagVal: "yolov8", wantType: ObjectYOLOv8},
+			{flagVal: "yolov9", wantType: ObjectYOLOv8},
+			{flagVal: "yolo11", wantType: ObjectYOLOv8},
+			{flagVal: "yolo12", wantType: ObjectYOLOv8},
+			{flagVal: "yolov5", wantType: ObjectYOLOv5},
+			{flagVal: "yolov10", wantType: ObjectYOLOv10},
 		}
 
 		for _, tc := range cases {
@@ -162,15 +164,9 @@ func TestConfig(t *testing.T) {
 				proc := app.Processors[0].(*vipsprocessor.Processor)
 				require.Len(t, proc.Detectors, 1)
 				objDet := proc.Detectors[0].(*Detector)
-
-				if tc.wantYOLO == nil {
-					_, ok := objDet.model.(*RTDETRModel)
-					assert.True(t, ok)
-				} else {
-					ym, ok := objDet.model.(*YOLOModel)
-					require.True(t, ok)
-					assert.Equal(t, *tc.wantYOLO, ym.yoloType)
-				}
+				objModel, ok := objDet.model.(*ObjectModel)
+				require.True(t, ok)
+				assert.Equal(t, tc.wantType, objModel.objectType)
 			})
 		}
 	})
@@ -192,8 +188,4 @@ func TestConfig(t *testing.T) {
 		assert.Contains(t, err.Error(), "yolo12")
 		assert.Contains(t, err.Error(), "rtdetr")
 	})
-}
-
-func ptrYOLOType(t YOLOType) *YOLOType {
-	return &t
 }

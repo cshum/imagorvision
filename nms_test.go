@@ -45,4 +45,24 @@ func TestNMS(t *testing.T) {
 	require.Len(t, allSorted, 4)
 	assert.Equal(t, 0.95, allSorted[0].Score)
 	assert.Equal(t, 0.7, allSorted[3].Score)
+
+	t.Run("caps proposals at maxNMSProposals keeping highest scores", func(t *testing.T) {
+		many := make([]imagor.DetectorRegion, maxNMSProposals+100)
+		for i := range many {
+			x := float64(i%100) * 0.009
+			y := float64(i/100) * 0.009
+			many[i] = imagor.DetectorRegion{
+				Left:   x,
+				Top:    y,
+				Right:  x + 0.005,
+				Bottom: y + 0.005,
+				Score:  float64(i) / float64(len(many)),
+				Name:   "obj",
+			}
+		}
+		kept := nms(many, 0.45)
+		assert.LessOrEqual(t, len(kept), maxNMSProposals)
+		require.NotEmpty(t, kept)
+		assert.InDelta(t, float64(len(many)-1)/float64(len(many)), kept[0].Score, 1e-9)
+	})
 }
