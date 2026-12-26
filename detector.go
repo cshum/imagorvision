@@ -102,7 +102,6 @@ func (d *Detector) Startup(_ context.Context) error {
 
 	sessOpts := ort.SessionOptions{
 		IntraOpThreads: d.intraOpThreads,
-		InterOpThreads: d.interOpThreads,
 	}
 
 	var (

@@ -57,10 +57,12 @@ func (s *Session) Run(ctx context.Context, inputs []Tensor, outputNames []string
 	api := s.api
 
 	var runOpts *C.OrtRunOptions
-	if err := statusErr(api, C.ort_create_run_options(api, &runOpts)); err != nil {
-		return nil, fmt.Errorf("ort: create run options: %w", err)
+	if ctx.Done() != nil {
+		if err := statusErr(api, C.ort_create_run_options(api, &runOpts)); err != nil {
+			return nil, fmt.Errorf("ort: create run options: %w", err)
+		}
+		defer C.ort_release_run_options(api, runOpts)
 	}
-	defer C.ort_release_run_options(api, runOpts)
 
 	// Unpin runs last (LIFO) so pinned Go buffers stay valid until all OrtValues are released.
 	var pinner runtime.Pinner
@@ -93,7 +95,7 @@ func (s *Session) Run(ctx context.Context, inputs []Tensor, outputNames []string
 		}
 	}()
 
-	var zeroByte byte
+	var zeroWord int64
 	zeroPinned := false
 
 	for i, in := range inputs {
@@ -106,10 +108,10 @@ func (s *Session) Run(ctx context.Context, inputs []Tensor, outputNames []string
 		)
 		if elemCounts[i] == 0 {
 			if !zeroPinned {
-				pinner.Pin(&zeroByte)
+				pinner.Pin(&zeroWord)
 				zeroPinned = true
 			}
-			dataPtr = unsafe.Pointer(&zeroByte)
+			dataPtr = unsafe.Pointer(&zeroWord)
 		} else if elemTypes[i] == C.ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT {
 			pinner.Pin(&in.Float32[0])
 			dataPtr = unsafe.Pointer(&in.Float32[0])
@@ -143,11 +145,13 @@ func (s *Session) Run(ctx context.Context, inputs []Tensor, outputNames []string
 
 	// Synchronize context cancellation with runOpts lifetime so ReleaseRunOptions
 	// never races with RunOptionsSetTerminate.
-	var termMu sync.Mutex
-	finished := false
-	var stopCancel func() bool
-	var cancelDone chan struct{}
-	if ctx.Done() != nil {
+	var (
+		termMu     sync.Mutex
+		finished   bool
+		stopCancel func() bool
+		cancelDone chan struct{}
+	)
+	if runOpts != nil {
 		cancelDone = make(chan struct{})
 		stopCancel = context.AfterFunc(ctx, func() {
 			defer close(cancelDone)
@@ -171,11 +175,13 @@ func (s *Session) Run(ctx context.Context, inputs []Tensor, outputNames []string
 		(**C.OrtValue)(unsafe.Pointer(&outValPtrs[0])),
 	))
 
-	termMu.Lock()
-	finished = true
-	termMu.Unlock()
-	if stopCancel != nil && !stopCancel() {
-		<-cancelDone
+	if stopCancel != nil {
+		termMu.Lock()
+		finished = true
+		termMu.Unlock()
+		if !stopCancel() {
+			<-cancelDone
+		}
 	}
 
 	runtime.KeepAlive(inputs)

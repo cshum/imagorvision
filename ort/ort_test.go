@@ -27,7 +27,7 @@ func TestSessionFromFileAndBytes(t *testing.T) {
 	require.NoError(t, err)
 
 	t.Run("from file", func(t *testing.T) {
-		sess, err := NewSessionFromFile(modelPath, SessionOptions{IntraOpThreads: 1, InterOpThreads: 1})
+		sess, err := NewSessionFromFile(modelPath, SessionOptions{IntraOpThreads: 1})
 		require.NoError(t, err)
 		defer func() { require.NoError(t, sess.Close()) }()
 
@@ -214,9 +214,24 @@ func TestSessionRunValidationAndCancellation(t *testing.T) {
 		assert.Error(t, err)
 	})
 
+	t.Run("background context without run options completes cleanly", func(t *testing.T) {
+		ctx := context.Background()
+		require.Nil(t, ctx.Done())
+		input := Tensor{
+			Name:    "input",
+			Shape:   []int64{1, 3, 640, 640},
+			Float32: make([]float32, 1*3*640*640),
+		}
+		outs, err := sess.Run(ctx, []Tensor{input}, []string{"cls_8"})
+		require.NoError(t, err)
+		require.Len(t, outs, 1)
+		assert.Len(t, outs[0].Float32, 6400)
+	})
+
 	t.Run("cancelable context completes cleanly", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
+		require.NotNil(t, ctx.Done())
 		input := Tensor{
 			Name:    "input",
 			Shape:   []int64{1, 3, 640, 640},

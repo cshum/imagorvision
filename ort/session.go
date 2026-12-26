@@ -21,9 +21,6 @@ type SessionOptions struct {
 	// IntraOpThreads controls parallelism within individual operators.
 	// Values <= 0 default to 1.
 	IntraOpThreads int
-	// InterOpThreads controls parallelism across independent operators.
-	// Values <= 0 default to 1.
-	InterOpThreads int
 }
 
 // Session wraps an ONNX Runtime OrtSession for concurrent CPU inference.
@@ -59,7 +56,7 @@ func buildSessionOptions(api *C.OrtApi, opts SessionOptions) (*C.OrtSessionOptio
 		C.ort_release_session_options(api, cOpts)
 		return nil, fmt.Errorf("ort: set intra-op threads: %w", err)
 	}
-	if err := statusErr(api, C.ort_set_inter_op_num_threads(api, cOpts, clampThreadCount(opts.InterOpThreads))); err != nil {
+	if err := statusErr(api, C.ort_set_inter_op_num_threads(api, cOpts, 1)); err != nil {
 		C.ort_release_session_options(api, cOpts)
 		return nil, fmt.Errorf("ort: set inter-op threads: %w", err)
 	}
@@ -84,9 +81,9 @@ func newSession(
 		releaseEnv()
 		return nil, err
 	}
-	defer C.ort_release_session_options(api, cOpts)
 
 	cSess, err := create(api, env, cOpts)
+	C.ort_release_session_options(api, cOpts)
 	if err != nil {
 		releaseEnv()
 		return nil, err
@@ -165,70 +162,86 @@ type ioMetadata struct {
 	outputShapes [][]int64
 }
 
-func readOrtName(api *C.OrtApi, alloc *C.OrtAllocator, cname *C.char, kind string, index int) (string, error) {
-	name := C.GoString(cname)
-	if err := statusErr(api, C.ort_allocator_free(api, alloc, unsafe.Pointer(cname))); err != nil {
-		return "", fmt.Errorf("ort: free %s name %d: %w", kind, index, err)
-	}
-	return name, nil
-}
-
 func queryIOMetadata(api *C.OrtApi, sess *C.OrtSession) (ioMetadata, error) {
 	var alloc *C.OrtAllocator
 	if err := statusErr(api, C.ort_get_allocator_with_default_options(api, &alloc)); err != nil {
 		return ioMetadata{}, fmt.Errorf("ort: get default allocator: %w", err)
 	}
 
-	var inCount C.size_t
-	if err := statusErr(api, C.ort_session_get_input_count(api, sess, &inCount)); err != nil {
-		return ioMetadata{}, fmt.Errorf("ort: get input count: %w", err)
+	inNames, inShapes, err := queryPorts(
+		api, alloc, "input",
+		func(out *C.size_t) *C.OrtStatus { return C.ort_session_get_input_count(api, sess, out) },
+		func(i C.size_t, out **C.char) *C.OrtStatus {
+			return C.ort_session_get_input_name(api, sess, i, alloc, out)
+		},
+		func(i C.size_t, out **C.OrtTypeInfo) *C.OrtStatus {
+			return C.ort_session_get_input_type_info(api, sess, i, out)
+		},
+	)
+	if err != nil {
+		return ioMetadata{}, err
 	}
-	meta := ioMetadata{
-		inputNames:  make([]string, int(inCount)),
-		inputShapes: make([][]int64, int(inCount)),
+
+	outNames, outShapes, err := queryPorts(
+		api, alloc, "output",
+		func(out *C.size_t) *C.OrtStatus { return C.ort_session_get_output_count(api, sess, out) },
+		func(i C.size_t, out **C.char) *C.OrtStatus {
+			return C.ort_session_get_output_name(api, sess, i, alloc, out)
+		},
+		func(i C.size_t, out **C.OrtTypeInfo) *C.OrtStatus {
+			return C.ort_session_get_output_type_info(api, sess, i, out)
+		},
+	)
+	if err != nil {
+		return ioMetadata{}, err
 	}
-	for i := range int(inCount) {
+
+	return ioMetadata{
+		inputNames:   inNames,
+		inputShapes:  inShapes,
+		outputNames:  outNames,
+		outputShapes: outShapes,
+	}, nil
+}
+
+func queryPorts(
+	api *C.OrtApi,
+	alloc *C.OrtAllocator,
+	kind string,
+	getCount func(*C.size_t) *C.OrtStatus,
+	getName func(C.size_t, **C.char) *C.OrtStatus,
+	getTypeInfo func(C.size_t, **C.OrtTypeInfo) *C.OrtStatus,
+) ([]string, [][]int64, error) {
+	var count C.size_t
+	if err := statusErr(api, getCount(&count)); err != nil {
+		return nil, nil, fmt.Errorf("ort: get %s count: %w", kind, err)
+	}
+	n := int(count)
+	names := make([]string, n)
+	shapes := make([][]int64, n)
+	for i := range n {
 		var cname *C.char
-		if err := statusErr(api, C.ort_session_get_input_name(api, sess, C.size_t(i), alloc, &cname)); err != nil {
-			return ioMetadata{}, fmt.Errorf("ort: get input name %d: %w", i, err)
+		if err := statusErr(api, getName(C.size_t(i), &cname)); err != nil {
+			return nil, nil, fmt.Errorf("ort: get %s name %d: %w", kind, i, err)
 		}
-		name, err := readOrtName(api, alloc, cname, "input", i)
-		if err != nil {
-			return ioMetadata{}, err
+		name := C.GoString(cname)
+		if err := statusErr(api, C.ort_allocator_free(api, alloc, unsafe.Pointer(cname))); err != nil {
+			return nil, nil, fmt.Errorf("ort: free %s name %d: %w", kind, i, err)
 		}
-		meta.inputNames[i] = name
+		names[i] = name
 
-		shape, err := queryInputShape(api, sess, i)
+		var typeInfo *C.OrtTypeInfo
+		if err := statusErr(api, getTypeInfo(C.size_t(i), &typeInfo)); err != nil {
+			return nil, nil, fmt.Errorf("ort: get %s type info %d: %w", kind, i, err)
+		}
+		shape, err := queryTensorShape(api, typeInfo)
+		C.ort_release_type_info(api, typeInfo)
 		if err != nil {
-			return ioMetadata{}, err
+			return nil, nil, fmt.Errorf("ort: %s %d: %w", kind, i, err)
 		}
-		meta.inputShapes[i] = shape
+		shapes[i] = shape
 	}
-
-	var outCount C.size_t
-	if err := statusErr(api, C.ort_session_get_output_count(api, sess, &outCount)); err != nil {
-		return ioMetadata{}, fmt.Errorf("ort: get output count: %w", err)
-	}
-	meta.outputNames = make([]string, int(outCount))
-	meta.outputShapes = make([][]int64, int(outCount))
-	for i := range int(outCount) {
-		var cname *C.char
-		if err := statusErr(api, C.ort_session_get_output_name(api, sess, C.size_t(i), alloc, &cname)); err != nil {
-			return ioMetadata{}, fmt.Errorf("ort: get output name %d: %w", i, err)
-		}
-		name, err := readOrtName(api, alloc, cname, "output", i)
-		if err != nil {
-			return ioMetadata{}, err
-		}
-		meta.outputNames[i] = name
-
-		shape, err := queryOutputShape(api, sess, i)
-		if err != nil {
-			return ioMetadata{}, err
-		}
-		meta.outputShapes[i] = shape
-	}
-	return meta, nil
+	return names, shapes, nil
 }
 
 func queryTensorShape(api *C.OrtApi, typeInfo *C.OrtTypeInfo) ([]int64, error) {
@@ -240,34 +253,6 @@ func queryTensorShape(api *C.OrtApi, typeInfo *C.OrtTypeInfo) ([]int64, error) {
 		return nil, nil
 	}
 	return readDimensions(api, tensorInfo)
-}
-
-func queryInputShape(api *C.OrtApi, sess *C.OrtSession, index int) ([]int64, error) {
-	var typeInfo *C.OrtTypeInfo
-	if err := statusErr(api, C.ort_session_get_input_type_info(api, sess, C.size_t(index), &typeInfo)); err != nil {
-		return nil, fmt.Errorf("ort: get input type info %d: %w", index, err)
-	}
-	defer C.ort_release_type_info(api, typeInfo)
-
-	shape, err := queryTensorShape(api, typeInfo)
-	if err != nil {
-		return nil, fmt.Errorf("ort: input %d: %w", index, err)
-	}
-	return shape, nil
-}
-
-func queryOutputShape(api *C.OrtApi, sess *C.OrtSession, index int) ([]int64, error) {
-	var typeInfo *C.OrtTypeInfo
-	if err := statusErr(api, C.ort_session_get_output_type_info(api, sess, C.size_t(index), &typeInfo)); err != nil {
-		return nil, fmt.Errorf("ort: get output type info %d: %w", index, err)
-	}
-	defer C.ort_release_type_info(api, typeInfo)
-
-	shape, err := queryTensorShape(api, typeInfo)
-	if err != nil {
-		return nil, fmt.Errorf("ort: output %d: %w", index, err)
-	}
-	return shape, nil
 }
 
 func cloneShapes(shapes [][]int64) [][]int64 {
