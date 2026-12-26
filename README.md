@@ -2,6 +2,7 @@
 
 [![Test Status](https://github.com/cshum/imagorvision/workflows/test/badge.svg)](https://github.com/cshum/imagorvision/actions/workflows/test.yml)
 [![Docker Hub](https://img.shields.io/badge/docker-shumc/imagorvision-blue.svg)](https://hub.docker.com/r/shumc/imagorvision/)
+[![Docs](https://img.shields.io/badge/docs-docs.imagor.net-white)](https://docs.imagor.net/imagorvision)
 
 `imagorvision` adds ONNX Runtime face detection, object detection, image embeddings, and image classification to [imagor](https://github.com/cshum/imagor). It includes an embedded YuNet face detector for smart cropping and privacy redaction. It also loads external ONNX models for object detection (YOLOX, YOLOv8, YOLOv9, YOLO11, YOLO12, YOLOv5, YOLOv10, RT-DETR, and D-FINE), image embeddings (`embed()`), and image classification (`classify()`).
 
@@ -73,7 +74,7 @@ See the [ONNX models guide](docs/models.md) for model formats, custom label file
 
 ## Filters
 
-`imagorvision` drives the built-in imagor detection filters. See the [imagor filters reference](https://github.com/cshum/imagor#filters) for all image filters.
+`imagorvision` drives the built-in imagor detection filters. See the [imagor filters reference](https://docs.imagor.net/filters) for all image filters.
 
 - `draw_detections()` draws color-coded bounding boxes for all detected regions. Each class name hashes to a consistent color.
 - `redact([mode[, strength]])` obscures all regions returned by active detectors. `mode` accepts `blur` (default, sigma `15`), `pixelate` (block size `10`), or any color name or hex value such as `black`, `white`, or `ff0000`.
@@ -83,7 +84,7 @@ When `-vision-object-model` is set, `redact()` and `redact_oval()` obscure both 
 
 ## Metadata
 
-Prepend `/meta` to inspect detected regions as JSON in output-image pixel coordinates. Detection runs only when the URL requests `smart`, `draw_detections()`, or `redact()`:
+Prepend [`/meta`](https://docs.imagor.net/metadata-and-exif) to inspect detected regions as JSON in output-image pixel coordinates. Detection runs only when the URL requests `smart`, `draw_detections()`, `redact()`, or `redact_oval()`:
 
 ```text
 http://localhost:8000/unsafe/meta/smart/https://raw.githubusercontent.com/cshum/imagorvision/main/testdata/people.jpg
@@ -145,7 +146,7 @@ http://localhost:8000/unsafe/meta/filters:embed():classify(2)/https://raw.github
 
 ## Configuration
 
-The table below lists `imagorvision` flags and environment variables. See the [imagor configuration reference](https://github.com/cshum/imagor#configuration) for shared server and libvips flags, including `-vips-detector-probe-size` (default `400`).
+The table below lists `imagorvision` flags and environment variables. See the [imagor configuration reference](https://docs.imagor.net/configuration) for shared server and libvips flags, including `-vips-detector-probe-size` (default `400`).
 
 | Flag | Env var | Default | Description |
 |---|---|---|---|
