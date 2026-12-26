@@ -1,0 +1,40 @@
+name: dockerhub-readme
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'README.md'
+      - '.github/workflows/dockerhub-readme.yml'
+  workflow_dispatch:
+
+jobs:
+  description:
+    name: Sync Docker Hub description
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    if: github.repository == 'cshum/imagorvision'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Generate Docker Hub description
+        run: |
+          echo "dropping $(grep -c -E '<|^\[!\[' README.md || true) line(s) carrying raw HTML or badges"
+          grep -v -E '<|^\[!\[' README.md | cat -s \
+            | sed \
+              -e 's|](testdata/|](https://raw.githubusercontent.com/cshum/imagorvision/main/testdata/|g' \
+              -e 's|](docs/|](https://github.com/cshum/imagorvision/blob/main/docs/|g' \
+              -e 's|](LICENSE)|](https://github.com/cshum/imagorvision/blob/main/LICENSE)|g' \
+            > "$RUNNER_TEMP/dockerhub-readme.md"
+
+      - name: Update Docker Hub description
+        uses: peter-evans/dockerhub-description@v5
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: shumc/imagorvision
+          short-description: ONNX Runtime face detection, object detection, embeddings, and classification for imagor
+          readme-filepath: ${{ runner.temp }}/dockerhub-readme.md
