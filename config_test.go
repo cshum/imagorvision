@@ -42,6 +42,22 @@ func TestConfig(t *testing.T) {
 		assert.Equal(t, 0.3, m.iouThreshold)
 	})
 
+	t.Run("face model flag enables face detector automatically", func(t *testing.T) {
+		srv := config.CreateServer([]string{
+			"-onnx-face-model", "/models/custom_yunet.onnx",
+		}, vipsconfig.WithVips, WithONNX)
+		app := srv.App.(*imagor.Imagor)
+		proc := app.Processors[0].(*vipsprocessor.Processor)
+		require.Len(t, proc.Detectors, 1)
+
+		d, ok := proc.Detectors[0].(*Detector)
+		require.True(t, ok)
+		assert.Equal(t, "/models/custom_yunet.onnx", d.modelPath)
+		assert.Nil(t, d.modelBytes)
+		_, ok = d.model.(*YuNetModel)
+		assert.True(t, ok)
+	})
+
 	t.Run("face and object flags wired", func(t *testing.T) {
 		srv := config.CreateServer([]string{
 			"-onnx-face-detector",
@@ -64,6 +80,7 @@ func TestConfig(t *testing.T) {
 		faceDet, ok := proc.Detectors[0].(*Detector)
 		require.True(t, ok)
 		assert.Equal(t, "/models/custom_yunet.onnx", faceDet.modelPath)
+		assert.Nil(t, faceDet.modelBytes)
 		assert.Equal(t, 2, faceDet.intraOpThreads)
 		assert.Equal(t, 250, faceDet.cacheSize)
 		assert.Equal(t, 30*time.Minute, faceDet.cacheTTL)
@@ -80,9 +97,24 @@ func TestConfig(t *testing.T) {
 		objModel := objDet.model.(*RTDETRModel)
 		assert.Equal(t, "/models/labels.txt", objModel.labelsFile)
 		assert.Equal(t, 512, objModel.inputSize)
+		assert.True(t, objModel.inputSizeConfigured)
 		assert.Equal(t, 0.45, objModel.scoreThreshold)
 		assert.Contains(t, objModel.classes, "person")
 		assert.Contains(t, objModel.classes, "car")
 		assert.Len(t, objModel.classes, 2)
+	})
+
+	t.Run("object model omits explicit input size by default for static shape auto-adoption", func(t *testing.T) {
+		srv := config.CreateServer([]string{
+			"-onnx-object-model", "/models/dfine.onnx",
+		}, vipsconfig.WithVips, WithONNX)
+		app := srv.App.(*imagor.Imagor)
+		proc := app.Processors[0].(*vipsprocessor.Processor)
+		require.Len(t, proc.Detectors, 1)
+
+		objDet := proc.Detectors[0].(*Detector)
+		objModel := objDet.model.(*RTDETRModel)
+		assert.Equal(t, 640, objModel.inputSize)
+		assert.False(t, objModel.inputSizeConfigured)
 	})
 }

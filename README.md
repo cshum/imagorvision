@@ -36,11 +36,11 @@ make build
 
 Pass `-onnx-face-detector` to enable face detection using the embedded `models/face_detection_yunet_2023mar.onnx` model (227 KB). No external download is required.
 
-Override the embedded model with `-onnx-face-model /path/to/yunet.onnx` if you maintain a custom YuNet export. Tune sensitivity with `-onnx-face-score-threshold` (default `0.6`) and `-onnx-face-iou-threshold` (default `0.3`).
+Pass `-onnx-face-model /path/to/yunet.onnx` to enable face detection with a custom YuNet export. Tune sensitivity with `-onnx-face-score-threshold` (default `0.6`) and `-onnx-face-iou-threshold` (default `0.3`).
 
 ## Object detection with RT-DETR or D-FINE
 
-Pass `-onnx-object-model` with a path to any standard RT-DETR or D-FINE ONNX export that accepts `images` (`[1, 3, H, W]` RGB float32 in `[0, 1]`) and optional `orig_target_sizes` (`[1, 2]` int64 `[height, width]`), and outputs `labels`, `boxes`, and `scores`:
+Pass `-onnx-object-model` with a path to any standard RT-DETR or D-FINE ONNX export that accepts `images` (`[1, 3, H, W]` RGB float32 in `[0, 1]`) and optional `orig_target_sizes` (`[1, 2]` int64 `[width, height]`), and outputs `labels`, `boxes`, and `scores`:
 
 ```bash
 docker run -p 8000:8000 \
@@ -61,12 +61,12 @@ Flags specific to `imagoronnx` and their environment variable equivalents are li
 | Flag | Env var | Default | Description |
 |---|---|---|---|
 | `-onnx-face-detector` | `ONNX_FACE_DETECTOR` | `false` | Enable ONNX YuNet face detection. |
-| `-onnx-face-model` | `ONNX_FACE_MODEL` | `""` | Custom YuNet ONNX file path. Empty uses the embedded model. |
+| `-onnx-face-model` | `ONNX_FACE_MODEL` | `""` | Custom YuNet ONNX file path. Setting this enables face detection; empty uses the embedded model when `-onnx-face-detector` is set. |
 | `-onnx-face-score-threshold` | `ONNX_FACE_SCORE_THRESHOLD` | `0.6` | Minimum face confidence score in `[0, 1]`. |
 | `-onnx-face-iou-threshold` | `ONNX_FACE_IOU_THRESHOLD` | `0.3` | IoU threshold for face non-maximum suppression. |
 | `-onnx-object-model` | `ONNX_OBJECT_MODEL` | `""` | Path to an RT-DETR or D-FINE ONNX model. |
 | `-onnx-object-labels` | `ONNX_OBJECT_LABELS` | `""` | Path to a newline-delimited class labels file (defaults to COCO-80). |
-| `-onnx-object-input-size` | `ONNX_OBJECT_INPUT_SIZE` | `640` | Square input dimension in pixels for object detection. |
+| `-onnx-object-input-size` | `ONNX_OBJECT_INPUT_SIZE` | `0` | Square input dimension in pixels (`0` auto-detects static model shape or defaults to `640`). |
 | `-onnx-object-score-threshold` | `ONNX_OBJECT_SCORE_THRESHOLD` | `0.5` | Minimum object confidence score in `[0, 1]`. |
 | `-onnx-object-classes` | `ONNX_OBJECT_CLASSES` | `""` | Comma-separated class allowlist (case-insensitive). |
 | `-onnx-threads` | `ONNX_THREADS` | `1` | ONNX Runtime intra-op thread count per session. |
@@ -103,20 +103,27 @@ func main() {
 Or construct detectors programmatically and pass them to `vipsprocessor.WithDetector`:
 
 ```go
-faceDetector := imagoronnx.NewYuNetDetector(
-	imagoronnx.WithScoreThreshold(0.6),
+faceDetector := imagoronnx.NewDetector(
+	imagoronnx.NewYuNetModel(
+		imagoronnx.WithYuNetScoreThreshold(0.6),
+	),
+	imagoronnx.WithModelBytes(imagoronnx.DefaultYuNetModelBytes()),
 	imagoronnx.WithThreads(2),
 	imagoronnx.WithCacheSize(500),
 )
 
-objectDetector := imagoronnx.NewRTDETRDetector(
-	"/models/dfine_s_coco.onnx",
-	imagoronnx.WithScoreThreshold(0.5),
-	imagoronnx.WithClasses("person", "car"),
+objectDetector := imagoronnx.NewDetector(
+	imagoronnx.NewRTDETRModel(
+		imagoronnx.WithRTDETRScoreThreshold(0.5),
+		imagoronnx.WithRTDETRClasses("person", "car"),
+	),
+	imagoronnx.WithModelPath("/models/dfine_s_coco.onnx"),
 )
 ```
 
-Implement the `imagoronnx.Model` interface and pass it to `imagoronnx.NewDetector` to integrate custom ONNX detection architectures without writing cgo code.
+For default model settings, use the convenience constructors `imagoronnx.NewYuNetDetector(...)` and `imagoronnx.NewRTDETRDetector(modelPath, ...)`.
+
+Implement the `imagoronnx.Model` interface (and optionally `imagoronnx.ModelConfigurator`) and pass it to `imagoronnx.NewDetector` to integrate custom ONNX detection architectures without writing cgo code.
 
 ## Model license
 

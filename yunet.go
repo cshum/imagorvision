@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/cshum/imagor"
 	"github.com/cshum/imagoronnx/ort"
@@ -13,8 +14,22 @@ import (
 //go:embed models/face_detection_yunet_2023mar.onnx
 var defaultYuNetModel []byte
 
+// DefaultYuNetModelBytes returns a copy of the embedded YuNet ONNX model bytes.
+func DefaultYuNetModelBytes() []byte {
+	return slices.Clone(defaultYuNetModel)
+}
+
 var (
-	yunetStrides     = [3]int{8, 16, 32}
+	yunetHeads = [3]struct {
+		stride int
+		cls    string
+		obj    string
+		bbox   string
+	}{
+		{stride: 8, cls: "cls_8", obj: "obj_8", bbox: "bbox_8"},
+		{stride: 16, cls: "cls_16", obj: "obj_16", bbox: "bbox_16"},
+		{stride: 32, cls: "cls_32", obj: "obj_32", bbox: "bbox_32"},
+	}
 	yunetOutputNames = []string{
 		"cls_8", "cls_16", "cls_32",
 		"obj_8", "obj_16", "obj_32",
@@ -25,19 +40,19 @@ var (
 // YuNetOption configures a YuNetModel.
 type YuNetOption func(*YuNetModel)
 
-// WithYuNetScoreThreshold sets the minimum face confidence score (default 0.6).
+// WithYuNetScoreThreshold sets the minimum face confidence score in [0, 1] (default 0.6).
 func WithYuNetScoreThreshold(threshold float64) YuNetOption {
 	return func(m *YuNetModel) {
-		if threshold > 0 {
+		if !math.IsNaN(threshold) && threshold >= 0 && threshold <= 1 {
 			m.scoreThreshold = threshold
 		}
 	}
 }
 
-// WithYuNetIoUThreshold sets the NMS IoU threshold (default 0.3).
+// WithYuNetIoUThreshold sets the NMS IoU threshold in [0, 1] (default 0.3).
 func WithYuNetIoUThreshold(threshold float64) YuNetOption {
 	return func(m *YuNetModel) {
-		if threshold >= 0 {
+		if !math.IsNaN(threshold) && threshold >= 0 && threshold <= 1 {
 			m.iouThreshold = threshold
 		}
 	}
@@ -77,10 +92,10 @@ func NewYuNetModel(opts ...YuNetOption) *YuNetModel {
 	return m
 }
 
-func (m *YuNetModel) configureSession(sess *ort.Session) error {
-	shapes := sess.InputShapes()
-	if len(shapes) > 0 && len(shapes[0]) == 4 {
-		h, w := shapes[0][2], shapes[0][3]
+// Configure adapts YuNetModel to static input shapes declared by the ONNX model.
+func (m *YuNetModel) Configure(info SessionInfo) error {
+	if len(info.InputShapes) > 0 && len(info.InputShapes[0]) == 4 {
+		h, w := info.InputShapes[0][2], info.InputShapes[0][3]
 		if h > 0 && w > 0 {
 			m.fixedHeight = int(h)
 			m.fixedWidth = int(w)
@@ -91,42 +106,35 @@ func (m *YuNetModel) configureSession(sess *ort.Session) error {
 
 // OutputNames returns the YuNet classification, objectness, and bounding-box head names.
 func (m *YuNetModel) OutputNames() []string {
-	out := make([]string, len(yunetOutputNames))
-	copy(out, yunetOutputNames)
-	return out
+	return slices.Clone(yunetOutputNames)
 }
 
 // Prepare converts sRGB(A) pixels into YuNet's [1, 3, padH, padW] BGR float32
 // tensor in [0, 255] with top-left placement and zero-padding on right/bottom.
 func (m *YuNetModel) Prepare(pixels []byte, width, height, bands int) ([]ort.Tensor, PreprocessMeta, error) {
-	if width <= 0 || height <= 0 || bands < 3 {
-		return nil, PreprocessMeta{}, fmt.Errorf("yunet: invalid image dimensions %dx%dx%d", width, height, bands)
+	if err := validatePixels("yunet", pixels, width, height, bands); err != nil {
+		return nil, PreprocessMeta{}, err
 	}
-	if len(pixels) < width*height*bands {
-		return nil, PreprocessMeta{}, fmt.Errorf("yunet: pixel buffer too short (%d < %d)", len(pixels), width*height*bands)
+
+	maxW, maxH := m.maxInputSize, m.maxInputSize
+	if m.fixedWidth > 0 && m.fixedHeight > 0 {
+		if maxW <= 0 || m.fixedWidth < maxW {
+			maxW = m.fixedWidth
+		}
+		if maxH <= 0 || m.fixedHeight < maxH {
+			maxH = m.fixedHeight
+		}
 	}
 
 	scaledW, scaledH := width, height
-	var canvasW, canvasH int
+	if maxW > 0 && maxH > 0 && (width > maxW || height > maxH) {
+		scale := math.Min(float64(maxW)/float64(width), float64(maxH)/float64(height))
+		scaledW = max(1, min(maxW, int(math.Round(float64(width)*scale))))
+		scaledH = max(1, min(maxH, int(math.Round(float64(height)*scale))))
+	}
 
-	if m.fixedWidth > 0 && m.fixedHeight > 0 {
-		maxW, maxH := m.fixedWidth, m.fixedHeight
-		if m.maxInputSize > 0 {
-			maxW = min(maxW, m.maxInputSize)
-			maxH = min(maxH, m.maxInputSize)
-		}
-		if width > maxW || height > maxH {
-			scale := math.Min(float64(maxW)/float64(width), float64(maxH)/float64(height))
-			scaledW = max(1, min(maxW, int(math.Round(float64(width)*scale))))
-			scaledH = max(1, min(maxH, int(math.Round(float64(height)*scale))))
-		}
-		canvasW, canvasH = m.fixedWidth, m.fixedHeight
-	} else {
-		if m.maxInputSize > 0 && (width > m.maxInputSize || height > m.maxInputSize) {
-			scale := float64(m.maxInputSize) / float64(max(width, height))
-			scaledW = max(1, int(math.Round(float64(width)*scale)))
-			scaledH = max(1, int(math.Round(float64(height)*scale)))
-		}
+	canvasW, canvasH := m.fixedWidth, m.fixedHeight
+	if canvasW <= 0 || canvasH <= 0 {
 		canvasW = ((scaledW-1)/32 + 1) * 32
 		canvasH = ((scaledH-1)/32 + 1) * 32
 	}
@@ -170,35 +178,26 @@ func (m *YuNetModel) Decode(outputs []ort.Tensor, meta PreprocessMeta) ([]imagor
 		scaleY = 1
 	}
 
-	byName := make(map[string]ort.Tensor, len(outputs))
-	for _, t := range outputs {
-		byName[t.Name] = t
-	}
+	srcW := float64(meta.SrcWidth)
+	srcH := float64(meta.SrcHeight)
 
 	var candidates []imagor.DetectorRegion
-	for _, stride := range yunetStrides {
-		clsName := fmt.Sprintf("cls_%d", stride)
-		objName := fmt.Sprintf("obj_%d", stride)
-		bboxName := fmt.Sprintf("bbox_%d", stride)
-
-		cls, okCls := byName[clsName]
-		obj, okObj := byName[objName]
-		bbox, okBbox := byName[bboxName]
+	for _, head := range yunetHeads {
+		cls, okCls := findTensor(outputs, head.cls)
+		obj, okObj := findTensor(outputs, head.obj)
+		bbox, okBbox := findTensor(outputs, head.bbox)
 		if !okCls || !okObj || !okBbox {
-			return nil, fmt.Errorf("yunet: missing output tensors for stride %d", stride)
+			return nil, fmt.Errorf("yunet: missing output tensors for stride %d", head.stride)
 		}
 
-		cols := meta.InputWidth / stride
-		rows := meta.InputHeight / stride
+		cols := meta.InputWidth / head.stride
+		rows := meta.InputHeight / head.stride
 		cells := rows * cols
 		if len(cls.Float32) < cells || len(obj.Float32) < cells || len(bbox.Float32) < cells*4 {
-			return nil, fmt.Errorf("yunet: output tensor size mismatch for stride %d (expected %d cells)", stride, cells)
+			return nil, fmt.Errorf("yunet: output tensor size mismatch for stride %d (expected %d cells)", head.stride, cells)
 		}
 
-		fStride := float64(stride)
-		srcW := float64(meta.SrcWidth)
-		srcH := float64(meta.SrcHeight)
-
+		fStride := float64(head.stride)
 		for r := range rows {
 			for c := range cols {
 				idx := r*cols + c
@@ -210,62 +209,22 @@ func (m *YuNetModel) Decode(outputs []ort.Tensor, meta PreprocessMeta) ([]imagor
 				}
 
 				bOff := idx * 4
-				dx := float64(bbox.Float32[bOff])
-				dy := float64(bbox.Float32[bOff+1])
-				dw := float64(bbox.Float32[bOff+2])
-				dh := float64(bbox.Float32[bOff+3])
+				cx := (float64(c) + float64(bbox.Float32[bOff])) * fStride
+				cy := (float64(r) + float64(bbox.Float32[bOff+1])) * fStride
+				bw := math.Exp(float64(bbox.Float32[bOff+2])) * fStride
+				bh := math.Exp(float64(bbox.Float32[bOff+3])) * fStride
 
-				cx := (float64(c) + dx) * fStride
-				cy := (float64(r) + dy) * fStride
-				bw := math.Exp(dw) * fStride
-				bh := math.Exp(dh) * fStride
+				left := (cx - bw/2) / scaleX / srcW
+				top := (cy - bh/2) / scaleY / srcH
+				right := (cx + bw/2) / scaleX / srcW
+				bottom := (cy + bh/2) / scaleY / srcH
 
-				x1 := (cx - bw/2 - meta.PadLeft) / scaleX
-				y1 := (cy - bh/2 - meta.PadTop) / scaleY
-				x2 := (cx + bw/2 - meta.PadLeft) / scaleX
-				y2 := (cy + bh/2 - meta.PadTop) / scaleY
-
-				left := x1 / srcW
-				top := y1 / srcH
-				right := x2 / srcW
-				bottom := y2 / srcH
-
-				if !isFinite(left) || !isFinite(top) || !isFinite(right) || !isFinite(bottom) {
-					continue
+				if region, ok := normalizeRegion(left, top, right, bottom, score, "face"); ok {
+					candidates = append(candidates, region)
 				}
-				left = clamp01(left)
-				top = clamp01(top)
-				right = clamp01(right)
-				bottom = clamp01(bottom)
-				if right <= left || bottom <= top {
-					continue
-				}
-
-				candidates = append(candidates, imagor.DetectorRegion{
-					Left:   left,
-					Top:    top,
-					Right:  right,
-					Bottom: bottom,
-					Score:  math.Round(score*10000) / 10000,
-					Name:   "face",
-				})
 			}
 		}
 	}
 
 	return nms(candidates, m.iouThreshold), nil
-}
-
-func clamp01(v float64) float64 {
-	if v < 0 {
-		return 0
-	}
-	if v > 1 {
-		return 1
-	}
-	return v
-}
-
-func isFinite(v float64) bool {
-	return !math.IsNaN(v) && !math.IsInf(v, 0)
 }

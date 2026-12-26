@@ -2,12 +2,12 @@ package imagoronnx
 
 import (
 	"math"
+	"slices"
 	"sort"
 
 	"github.com/cshum/imagor"
 )
 
-// iou computes the intersection-over-union of two bounding boxes.
 func iou(a, b imagor.DetectorRegion) float64 {
 	interLeft := math.Max(a.Left, b.Left)
 	interTop := math.Max(a.Top, b.Top)
@@ -30,15 +30,14 @@ func iou(a, b imagor.DetectorRegion) float64 {
 }
 
 // nms performs class-aware non-maximum suppression on regions sorted by
-// descending Score. Regions with different Name values do not suppress each
-// other. If iouThreshold <= 0, regions are returned sorted without suppression.
+// descending Score. If iouThreshold <= 0, regions are returned sorted without
+// suppression.
 func nms(regions []imagor.DetectorRegion, iouThreshold float64) []imagor.DetectorRegion {
 	if len(regions) == 0 {
 		return nil
 	}
 
-	sorted := make([]imagor.DetectorRegion, len(regions))
-	copy(sorted, regions)
+	sorted := slices.Clone(regions)
 	sort.SliceStable(sorted, func(i, j int) bool {
 		return sorted[i].Score > sorted[j].Score
 	})

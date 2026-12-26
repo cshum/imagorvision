@@ -16,7 +16,8 @@ ARG ENABLE_MOZJPEG=false
 COPY --from=golang-base /usr/local/go /usr/local/go
 
 RUN set -eux; \
-  case "${TARGETARCH}" in \
+  ARCH="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+  case "${ARCH}" in \
     amd64) \
       ORT_ARCH="x64"; \
       ORT_SHA256="bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503"; \
@@ -26,7 +27,7 @@ RUN set -eux; \
       ORT_SHA256="81a46251dd90da4122f4b9ceb4433f836fbc79ee1eddffca7c09033af81a1939"; \
       ;; \
     *) \
-      echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; \
+      echo "Unsupported architecture: ${ARCH}" >&2; \
       exit 1; \
       ;; \
   esac; \

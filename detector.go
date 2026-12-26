@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -51,8 +52,10 @@ func NewDetector(model Model, opts ...Option) *Detector {
 }
 
 // NewYuNetDetector creates a face Detector backed by the embedded YuNet model
-// (models/face_detection_yunet_2023mar.onnx). Pass WithModelPath to override
-// the embedded model with an external file.
+// (models/face_detection_yunet_2023mar.onnx) with default YuNet parameters.
+// Pass WithModelPath to override the embedded model with an external file, or
+// use NewDetector(NewYuNetModel(...), WithModelBytes(DefaultYuNetModelBytes()), ...)
+// to customize model options.
 func NewYuNetDetector(opts ...Option) *Detector {
 	allOpts := make([]Option, 0, len(opts)+1)
 	allOpts = append(allOpts, WithModelBytes(defaultYuNetModel))
@@ -60,7 +63,9 @@ func NewYuNetDetector(opts ...Option) *Detector {
 	return NewDetector(NewYuNetModel(), allOpts...)
 }
 
-// NewRTDETRDetector creates an object Detector for an RT-DETR or D-FINE ONNX model.
+// NewRTDETRDetector creates an object Detector for an RT-DETR or D-FINE ONNX
+// model with default RT-DETR parameters. Use NewDetector(NewRTDETRModel(...),
+// WithModelPath(modelPath), ...) to customize model options.
 func NewRTDETRDetector(modelPath string, opts ...Option) *Detector {
 	allOpts := make([]Option, 0, len(opts)+1)
 	allOpts = append(allOpts, WithModelPath(modelPath))
@@ -102,8 +107,13 @@ func (d *Detector) Startup(_ context.Context) error {
 		return err
 	}
 
-	if cfg, ok := d.model.(sessionConfigurator); ok {
-		if err := cfg.configureSession(sess); err != nil {
+	if cfg, ok := d.model.(ModelConfigurator); ok {
+		info := SessionInfo{
+			InputNames:  sess.InputNames(),
+			InputShapes: sess.InputShapes(),
+			OutputNames: sess.OutputNames(),
+		}
+		if err := cfg.Configure(info); err != nil {
 			_ = sess.Close()
 			return err
 		}
@@ -157,7 +167,8 @@ func (d *Detector) Detect(ctx context.Context, imagePath string, blob *imagor.Bl
 		return nil, nil
 	}
 	buf, width, height, bands, ok := blob.Memory()
-	if !ok || width <= 0 || height <= 0 || bands < 3 || len(buf) != width*height*bands {
+	expectedLen, valid := pixelBufferLen(width, height, bands)
+	if !ok || !valid || len(buf) != expectedLen {
 		return nil, nil
 	}
 
@@ -177,13 +188,13 @@ func (d *Detector) Detect(ctx context.Context, imagePath string, blob *imagor.Bl
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
-	if d.cache != nil && imagePath != "" {
-		if cached, hit := d.cache.Get(imagePath); hit {
-			return cloneRegions(cached), nil
-		}
-	}
 	if d.session == nil {
 		return nil, ErrNotStarted
+	}
+	if d.cache != nil && imagePath != "" {
+		if cached, hit := d.cache.Get(imagePath); hit {
+			return slices.Clone(cached), nil
+		}
 	}
 
 	inputs, meta, err := d.model.Prepare(buf, width, height, bands)
@@ -201,7 +212,7 @@ func (d *Detector) Detect(ctx context.Context, imagePath string, blob *imagor.Bl
 	regions = sanitizeRegions(raw)
 
 	if d.cache != nil && imagePath != "" {
-		stored := cloneRegions(regions)
+		stored := slices.Clone(regions)
 		if d.cacheTTL > 0 {
 			d.cache.SetWithTTL(imagePath, stored, 1, d.cacheTTL)
 		} else {
@@ -218,37 +229,9 @@ func sanitizeRegions(raw []imagor.DetectorRegion) []imagor.DetectorRegion {
 	}
 	out := make([]imagor.DetectorRegion, 0, len(raw))
 	for _, r := range raw {
-		if !isFinite(r.Left) || !isFinite(r.Top) || !isFinite(r.Right) || !isFinite(r.Bottom) {
-			continue
+		if region, ok := normalizeRegion(r.Left, r.Top, r.Right, r.Bottom, r.Score, r.Name); ok {
+			out = append(out, region)
 		}
-		left := clamp01(r.Left)
-		top := clamp01(r.Top)
-		right := clamp01(r.Right)
-		bottom := clamp01(r.Bottom)
-		if right <= left || bottom <= top {
-			continue
-		}
-		score := r.Score
-		if !isFinite(score) {
-			score = 0
-		}
-		out = append(out, imagor.DetectorRegion{
-			Left:   left,
-			Top:    top,
-			Right:  right,
-			Bottom: bottom,
-			Score:  score,
-			Name:   r.Name,
-		})
 	}
 	return out
-}
-
-func cloneRegions(src []imagor.DetectorRegion) []imagor.DetectorRegion {
-	if len(src) == 0 {
-		return nil
-	}
-	dst := make([]imagor.DetectorRegion, len(src))
-	copy(dst, src)
-	return dst
 }

@@ -52,16 +52,25 @@ func makeSolidBlob(w, h, bands int) *imagor.Blob {
 func TestDetectorLifecycle(t *testing.T) {
 	t.Run("startup and shutdown are idempotent", func(t *testing.T) {
 		d := NewYuNetDetector()
-		// Shutdown before Startup must be safe.
 		require.NoError(t, d.Shutdown(context.Background()))
 
 		require.NoError(t, d.Startup(context.Background()))
-		// Second Startup is a no-op.
 		require.NoError(t, d.Startup(context.Background()))
 
 		require.NoError(t, d.Shutdown(context.Background()))
-		// Second Shutdown is a no-op.
 		require.NoError(t, d.Shutdown(context.Background()))
+	})
+
+	t.Run("model source options are last-option-wins", func(t *testing.T) {
+		d1 := NewDetector(NewYuNetModel(), WithModelBytes(defaultYuNetModel), WithModelPath("/nonexistent.onnx"))
+		assert.Equal(t, "/nonexistent.onnx", d1.modelPath)
+		assert.Nil(t, d1.modelBytes)
+
+		d2 := NewDetector(NewYuNetModel(), WithModelPath("/nonexistent.onnx"), WithModelBytes(defaultYuNetModel))
+		assert.Equal(t, "", d2.modelPath)
+		assert.NotEmpty(t, d2.modelBytes)
+		require.NoError(t, d2.Startup(context.Background()))
+		require.NoError(t, d2.Shutdown(context.Background()))
 	})
 
 	t.Run("bad model bytes fails startup", func(t *testing.T) {
@@ -81,37 +90,34 @@ func TestDetectorLifecycle(t *testing.T) {
 }
 
 func TestDetectorGuards(t *testing.T) {
-	d := NewYuNetDetector()
+	d := NewYuNetDetector(WithCacheSize(16))
 
-	// Detect before Startup returns ErrNotStarted.
 	_, err := d.Detect(context.Background(), "", makeSolidBlob(64, 64, 3))
 	assert.ErrorIs(t, err, ErrNotStarted)
 
 	require.NoError(t, d.Startup(context.Background()))
 
-	// Nil blob returns nil, nil.
 	regions, err := d.Detect(context.Background(), "", nil)
 	assert.NoError(t, err)
 	assert.Empty(t, regions)
 
-	// Non-memory blob returns nil, nil.
 	regions, err = d.Detect(context.Background(), "", imagor.NewBlobFromBytes([]byte("raw")))
 	assert.NoError(t, err)
 	assert.Empty(t, regions)
 
-	// Mismatched buffer length returns nil, nil.
 	regions, err = d.Detect(context.Background(), "", imagor.NewBlobFromMemory(make([]byte, 10), 10, 10, 3))
 	assert.NoError(t, err)
 	assert.Empty(t, regions)
 
-	// Fewer than 3 bands returns nil, nil.
 	regions, err = d.Detect(context.Background(), "", imagor.NewBlobFromMemory(make([]byte, 100), 10, 10, 1))
 	assert.NoError(t, err)
 	assert.Empty(t, regions)
 
-	// Detect after Shutdown returns ErrNotStarted.
+	_, err = d.Detect(context.Background(), "cached.jpg", makeSolidBlob(64, 64, 3))
+	require.NoError(t, err)
+
 	require.NoError(t, d.Shutdown(context.Background()))
-	_, err = d.Detect(context.Background(), "", makeSolidBlob(64, 64, 3))
+	_, err = d.Detect(context.Background(), "cached.jpg", makeSolidBlob(64, 64, 3))
 	assert.ErrorIs(t, err, ErrNotStarted)
 }
 
@@ -151,46 +157,44 @@ func TestDetectorCacheDebugAndConcurrency(t *testing.T) {
 	require.NoError(t, d.Startup(context.Background()))
 	defer func() { require.NoError(t, d.Shutdown(context.Background())) }()
 
-	blob := loadJPEGMemoryBlob(t, "testdata/people.jpg")
+	people := loadJPEGMemoryBlob(t, "testdata/people.jpg")
+	solid := makeSolidBlob(64, 64, 3)
 
-	// Empty imagePath skips cache.
-	_, err := d.Detect(context.Background(), "", blob)
+	// Empty imagePath skips cache: a subsequent call with solid pixels runs inference and returns 0 faces.
+	rEmpty, err := d.Detect(context.Background(), "", people)
 	require.NoError(t, err)
-	_, ok := d.cache.Get("")
-	assert.False(t, ok)
+	require.GreaterOrEqual(t, len(rEmpty), 2)
+	rEmptySolid, err := d.Detect(context.Background(), "", solid)
+	require.NoError(t, err)
+	assert.Empty(t, rEmptySolid)
 
-	// Named imagePath populates cache.
-	r1, err := d.Detect(context.Background(), "people.jpg", blob)
+	// Named imagePath populates cache and isolates caller mutations.
+	r1, err := d.Detect(context.Background(), "people.jpg", people)
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, len(r1), 2)
 
-	// Mutating returned slice must not corrupt cached entry.
-	// Passing a solid blob proves the second call returns the cached faces rather than re-running inference.
 	origLeft := r1[0].Left
 	r1[0].Left = 0.999
-	r2, err := d.Detect(context.Background(), "people.jpg", makeSolidBlob(64, 64, 3))
+	r2, err := d.Detect(context.Background(), "people.jpg", solid)
 	require.NoError(t, err)
 	require.Equal(t, len(r1), len(r2))
 	assert.Equal(t, origLeft, r2[0].Left)
 
-	// Debug log entries emitted.
 	entries := logs.FilterMessage("onnx detect").All()
-	require.GreaterOrEqual(t, len(entries), 3)
+	require.GreaterOrEqual(t, len(entries), 4)
 	fields := entries[0].ContextMap()
 	assert.Contains(t, fields, "width")
 	assert.Contains(t, fields, "height")
 	assert.Contains(t, fields, "regions")
 	assert.Contains(t, fields, "took")
 
-	// Concurrent Detect calls under -race.
 	var wg sync.WaitGroup
 	errs := make(chan error, 6)
-	small := makeSolidBlob(64, 64, 3)
 	for range 6 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := d.Detect(context.Background(), "concurrent.jpg", small)
+			_, err := d.Detect(context.Background(), "concurrent.jpg", solid)
 			if err != nil {
 				errs <- err
 			}
@@ -212,15 +216,23 @@ func TestDetectorCacheTTL(t *testing.T) {
 	require.NoError(t, d.Startup(context.Background()))
 	defer func() { require.NoError(t, d.Shutdown(context.Background())) }()
 
-	_, err := d.Detect(context.Background(), "ttl.jpg", makeSolidBlob(64, 64, 3))
+	people := loadJPEGMemoryBlob(t, "testdata/people.jpg")
+	solid := makeSolidBlob(64, 64, 3)
+
+	r1, err := d.Detect(context.Background(), "ttl.jpg", people)
 	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(r1), 2)
 
-	_, ok := d.cache.Get("ttl.jpg")
-	assert.True(t, ok, "entry should exist immediately after Detect")
+	// Immediately calling Detect with solid pixels returns cached faces.
+	rHit, err := d.Detect(context.Background(), "ttl.jpg", solid)
+	require.NoError(t, err)
+	assert.Equal(t, len(r1), len(rHit))
 
+	// After TTL elapses, Detect re-runs inference on solid pixels and returns no faces.
 	time.Sleep(2 * ttl)
-	_, ok = d.cache.Get("ttl.jpg")
-	assert.False(t, ok, "entry should expire after TTL")
+	rMiss, err := d.Detect(context.Background(), "ttl.jpg", solid)
+	require.NoError(t, err)
+	assert.Empty(t, rMiss)
 }
 
 func TestSanitizeRegions(t *testing.T) {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 
@@ -23,14 +24,15 @@ func WithRTDETRInputSize(size int) RTDETROption {
 	return func(m *RTDETRModel) {
 		if size > 0 {
 			m.inputSize = size
+			m.inputSizeConfigured = true
 		}
 	}
 }
 
-// WithRTDETRScoreThreshold sets the minimum confidence score (default 0.5).
+// WithRTDETRScoreThreshold sets the minimum confidence score in [0, 1] (default 0.5).
 func WithRTDETRScoreThreshold(threshold float64) RTDETROption {
 	return func(m *RTDETRModel) {
-		if threshold > 0 {
+		if !math.IsNaN(threshold) && threshold >= 0 && threshold <= 1 {
 			m.scoreThreshold = threshold
 		}
 	}
@@ -40,9 +42,7 @@ func WithRTDETRScoreThreshold(threshold float64) RTDETROption {
 func WithRTDETRLabels(labels []string) RTDETROption {
 	return func(m *RTDETRModel) {
 		if len(labels) > 0 {
-			cp := make([]string, len(labels))
-			copy(cp, labels)
-			m.labels = cp
+			m.labels = slices.Clone(labels)
 			m.labelsFile = ""
 		}
 	}
@@ -64,34 +64,31 @@ func WithRTDETRClasses(classes ...string) RTDETROption {
 }
 
 // WithRTDETRIncludeOrigSizes controls whether Prepare emits the
-// "orig_target_sizes" input tensor (default true for standard RT-DETR / D-FINE exports).
+// "orig_target_sizes" input tensor (auto-detected during Configure when unset).
 func WithRTDETRIncludeOrigSizes(include bool) RTDETROption {
 	return func(m *RTDETRModel) {
-		m.includeOrigSizes = include
-		m.origSizesConfigured = true
+		v := include
+		m.includeOrigSizes = &v
 	}
 }
 
 // RTDETRModel implements Model for RT-DETR and D-FINE ONNX object detectors.
 type RTDETRModel struct {
 	inputSize           int
+	inputSizeConfigured bool
 	scoreThreshold      float64
 	labels              []string
 	labelsFile          string
 	classes             map[string]struct{}
-	includeOrigSizes    bool
-	origSizesConfigured bool
+	includeOrigSizes    *bool
 }
 
 // NewRTDETRModel constructs an RTDETRModel with COCO-80 labels and 640x640 input.
 func NewRTDETRModel(opts ...RTDETROption) *RTDETRModel {
-	labels := make([]string, len(cocoLabels))
-	copy(labels, cocoLabels)
 	m := &RTDETRModel{
-		inputSize:        640,
-		scoreThreshold:   0.5,
-		labels:           labels,
-		includeOrigSizes: true,
+		inputSize:      640,
+		scoreThreshold: 0.5,
+		labels:         slices.Clone(cocoLabels),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -101,7 +98,13 @@ func NewRTDETRModel(opts ...RTDETROption) *RTDETRModel {
 	return m
 }
 
-func (m *RTDETRModel) configureSession(sess *ort.Session) error {
+func (m *RTDETRModel) useOrigSizes() bool {
+	return m.includeOrigSizes == nil || *m.includeOrigSizes
+}
+
+// Configure validates/adopts static input shapes, loads optional label files,
+// and auto-detects whether the model expects "orig_target_sizes".
+func (m *RTDETRModel) Configure(info SessionInfo) error {
 	if m.labelsFile != "" {
 		loaded, err := loadLabelsFile(m.labelsFile)
 		if err != nil {
@@ -109,34 +112,44 @@ func (m *RTDETRModel) configureSession(sess *ort.Session) error {
 		}
 		m.labels = loaded
 	}
-	if !m.origSizesConfigured {
-		hasOrig := false
-		for _, name := range sess.InputNames() {
-			if name == "orig_target_sizes" {
-				hasOrig = true
-				break
+
+	shapeIdx := slices.Index(info.InputNames, "images")
+	if shapeIdx < 0 && len(info.InputShapes) > 0 {
+		shapeIdx = 0
+	}
+	if shapeIdx >= 0 && shapeIdx < len(info.InputShapes) && len(info.InputShapes[shapeIdx]) == 4 {
+		h, w := info.InputShapes[shapeIdx][2], info.InputShapes[shapeIdx][3]
+		if h > 0 && w > 0 {
+			if h != w {
+				return fmt.Errorf("rtdetr: static non-square input shape %dx%d is not supported", w, h)
+			}
+			if m.inputSizeConfigured {
+				if m.inputSize != int(w) {
+					return fmt.Errorf("rtdetr: configured input size %d does not match model static input size %d", m.inputSize, w)
+				}
+			} else {
+				m.inputSize = int(w)
 			}
 		}
-		m.includeOrigSizes = hasOrig
+	}
+
+	if m.includeOrigSizes == nil {
+		hasOrig := slices.Contains(info.InputNames, "orig_target_sizes")
+		m.includeOrigSizes = &hasOrig
 	}
 	return nil
 }
 
 // OutputNames returns the standard RT-DETR / D-FINE output tensor names.
 func (m *RTDETRModel) OutputNames() []string {
-	out := make([]string, len(rtdetrOutputNames))
-	copy(out, rtdetrOutputNames)
-	return out
+	return slices.Clone(rtdetrOutputNames)
 }
 
 // Prepare resizes sRGB(A) pixels to inputSize x inputSize in RGB [0, 1] NCHW
-// layout and optionally appends "orig_target_sizes" ([height, width]).
+// layout and optionally appends "orig_target_sizes" ([width, height]).
 func (m *RTDETRModel) Prepare(pixels []byte, width, height, bands int) ([]ort.Tensor, PreprocessMeta, error) {
-	if width <= 0 || height <= 0 || bands < 3 {
-		return nil, PreprocessMeta{}, fmt.Errorf("rtdetr: invalid image dimensions %dx%dx%d", width, height, bands)
-	}
-	if len(pixels) < width*height*bands {
-		return nil, PreprocessMeta{}, fmt.Errorf("rtdetr: pixel buffer too short (%d < %d)", len(pixels), width*height*bands)
+	if err := validatePixels("rtdetr", pixels, width, height, bands); err != nil {
+		return nil, PreprocessMeta{}, err
 	}
 
 	size := m.inputSize
@@ -151,14 +164,22 @@ func (m *RTDETRModel) Prepare(pixels []byte, width, height, bands int) ([]ort.Te
 		srcBands = 3
 	}
 
+	useOrig := m.useOrigSizes()
+	boxNormW, boxNormH := size, size
+	if useOrig {
+		boxNormW, boxNormH = width, height
+	}
+
 	data := pixelsToNCHW(src, size, size, srcBands, size, size, false, 1.0/255.0)
 	meta := PreprocessMeta{
-		SrcWidth:    width,
-		SrcHeight:   height,
-		InputWidth:  size,
-		InputHeight: size,
-		ScaleX:      float64(size) / float64(width),
-		ScaleY:      float64(size) / float64(height),
+		SrcWidth:      width,
+		SrcHeight:     height,
+		InputWidth:    size,
+		InputHeight:   size,
+		ScaleX:        float64(size) / float64(width),
+		ScaleY:        float64(size) / float64(height),
+		BoxNormWidth:  boxNormW,
+		BoxNormHeight: boxNormH,
 	}
 
 	tensors := []ort.Tensor{
@@ -168,11 +189,11 @@ func (m *RTDETRModel) Prepare(pixels []byte, width, height, bands int) ([]ort.Te
 			Float32: data,
 		},
 	}
-	if m.includeOrigSizes {
+	if useOrig {
 		tensors = append(tensors, ort.Tensor{
 			Name:  "orig_target_sizes",
 			Shape: []int64{1, 2},
-			Int64: []int64{int64(height), int64(width)},
+			Int64: []int64{int64(width), int64(height)},
 		})
 	}
 	return tensors, meta, nil
@@ -185,15 +206,14 @@ func (m *RTDETRModel) Decode(outputs []ort.Tensor, meta PreprocessMeta) ([]imago
 		return nil, errors.New("rtdetr: invalid preprocess metadata dimensions")
 	}
 
-	byName := make(map[string]ort.Tensor, len(outputs))
-	for _, t := range outputs {
-		byName[t.Name] = t
-	}
-	labelsT, okL := byName["labels"]
-	boxesT, okB := byName["boxes"]
-	scoresT, okS := byName["scores"]
+	labelsT, okL := findTensor(outputs, "labels")
+	boxesT, okB := findTensor(outputs, "boxes")
+	scoresT, okS := findTensor(outputs, "scores")
 	if !okL || !okB || !okS {
 		return nil, errors.New("rtdetr: missing required output tensors (labels, boxes, scores)")
+	}
+	if scoresT.Float32 == nil || boxesT.Float32 == nil {
+		return nil, errors.New("rtdetr: scores and boxes tensors must be float32")
 	}
 
 	n := len(scoresT.Float32)
@@ -201,33 +221,33 @@ func (m *RTDETRModel) Decode(outputs []ort.Tensor, meta PreprocessMeta) ([]imago
 		return nil, fmt.Errorf("rtdetr: boxes tensor length %d is smaller than %d*4", len(boxesT.Float32), n)
 	}
 
-	var labelIDs []int
+	var labelsInt64 []int64
+	var labelsFloat32 []float32
 	switch {
 	case labelsT.Int64 != nil:
 		if len(labelsT.Int64) < n {
 			return nil, fmt.Errorf("rtdetr: labels tensor length %d is smaller than %d", len(labelsT.Int64), n)
 		}
-		labelIDs = make([]int, n)
-		for i := range n {
-			labelIDs[i] = int(labelsT.Int64[i])
-		}
+		labelsInt64 = labelsT.Int64
 	case labelsT.Float32 != nil:
 		if len(labelsT.Float32) < n {
 			return nil, fmt.Errorf("rtdetr: labels tensor length %d is smaller than %d", len(labelsT.Float32), n)
 		}
-		labelIDs = make([]int, n)
-		for i := range n {
-			labelIDs[i] = int(math.Round(float64(labelsT.Float32[i])))
-		}
+		labelsFloat32 = labelsT.Float32
 	default:
 		return nil, errors.New("rtdetr: labels tensor must be int64 or float32")
 	}
 
-	normW := float64(meta.SrcWidth)
-	normH := float64(meta.SrcHeight)
-	if !m.includeOrigSizes && meta.InputWidth > 0 && meta.InputHeight > 0 {
-		normW = float64(meta.InputWidth)
-		normH = float64(meta.InputHeight)
+	normW := float64(meta.BoxNormWidth)
+	normH := float64(meta.BoxNormHeight)
+	if normW <= 0 || normH <= 0 {
+		if !m.useOrigSizes() && meta.InputWidth > 0 && meta.InputHeight > 0 {
+			normW = float64(meta.InputWidth)
+			normH = float64(meta.InputHeight)
+		} else {
+			normW = float64(meta.SrcWidth)
+			normH = float64(meta.SrcHeight)
+		}
 	}
 
 	var regions []imagor.DetectorRegion
@@ -237,7 +257,18 @@ func (m *RTDETRModel) Decode(outputs []ort.Tensor, meta PreprocessMeta) ([]imago
 			continue
 		}
 
-		name := m.labelForID(labelIDs[i])
+		var labelID int
+		if labelsInt64 != nil {
+			labelID = int(labelsInt64[i])
+		} else {
+			rawLabel := float64(labelsFloat32[i])
+			if !isFinite(rawLabel) {
+				continue
+			}
+			labelID = int(math.Round(rawLabel))
+		}
+
+		name := m.labelForID(labelID)
 		if len(m.classes) > 0 {
 			if _, ok := m.classes[strings.ToLower(name)]; !ok {
 				continue
@@ -245,30 +276,14 @@ func (m *RTDETRModel) Decode(outputs []ort.Tensor, meta PreprocessMeta) ([]imago
 		}
 
 		bOff := i * 4
-		x1 := float64(boxesT.Float32[bOff])
-		y1 := float64(boxesT.Float32[bOff+1])
-		x2 := float64(boxesT.Float32[bOff+2])
-		y2 := float64(boxesT.Float32[bOff+3])
-		if !isFinite(x1) || !isFinite(y1) || !isFinite(x2) || !isFinite(y2) {
-			continue
-		}
+		left := float64(boxesT.Float32[bOff]) / normW
+		top := float64(boxesT.Float32[bOff+1]) / normH
+		right := float64(boxesT.Float32[bOff+2]) / normW
+		bottom := float64(boxesT.Float32[bOff+3]) / normH
 
-		left := clamp01(x1 / normW)
-		top := clamp01(y1 / normH)
-		right := clamp01(x2 / normW)
-		bottom := clamp01(y2 / normH)
-		if right <= left || bottom <= top {
-			continue
+		if region, ok := normalizeRegion(left, top, right, bottom, score, name); ok {
+			regions = append(regions, region)
 		}
-
-		regions = append(regions, imagor.DetectorRegion{
-			Left:   left,
-			Top:    top,
-			Right:  right,
-			Bottom: bottom,
-			Score:  math.Round(score*10000) / 10000,
-			Name:   name,
-		})
 	}
 
 	sort.SliceStable(regions, func(i, j int) bool {
