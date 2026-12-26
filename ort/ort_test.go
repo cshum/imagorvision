@@ -33,11 +33,21 @@ func TestSessionFromFileAndBytes(t *testing.T) {
 
 		assert.Equal(t, []string{"input"}, sess.InputNames())
 		assert.Equal(t, [][]int64{{1, 3, 640, 640}}, sess.InputShapes())
-		assert.Contains(t, sess.OutputNames(), "cls_8")
-		assert.Contains(t, sess.OutputNames(), "obj_8")
-		assert.Contains(t, sess.OutputNames(), "bbox_8")
-		assert.Contains(t, sess.OutputNames(), "cls_32")
-		assert.Contains(t, sess.OutputNames(), "bbox_32")
+		outNames := sess.OutputNames()
+		outShapes := sess.OutputShapes()
+		assert.Contains(t, outNames, "cls_8")
+		assert.Contains(t, outNames, "obj_8")
+		assert.Contains(t, outNames, "bbox_8")
+		assert.Contains(t, outNames, "cls_32")
+		assert.Contains(t, outNames, "bbox_32")
+		require.Len(t, outShapes, len(outNames))
+		for i, sh := range outShapes {
+			assert.NotEmpty(t, sh, "output %s should have a declared shape", outNames[i])
+		}
+		// Mutating returned shapes must not affect subsequent calls.
+		origDim := outShapes[0][0]
+		outShapes[0][0] = 9999
+		assert.Equal(t, origDim, sess.OutputShapes()[0][0])
 	})
 
 	t.Run("from bytes", func(t *testing.T) {

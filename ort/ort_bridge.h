@@ -27,6 +27,7 @@ OrtStatus* ort_session_get_output_count(const OrtApi* api, const OrtSession* ses
 OrtStatus* ort_session_get_input_name(const OrtApi* api, const OrtSession* session, size_t index, OrtAllocator* allocator, char** out);
 OrtStatus* ort_session_get_output_name(const OrtApi* api, const OrtSession* session, size_t index, OrtAllocator* allocator, char** out);
 OrtStatus* ort_session_get_input_type_info(const OrtApi* api, const OrtSession* session, size_t index, OrtTypeInfo** out);
+OrtStatus* ort_session_get_output_type_info(const OrtApi* api, const OrtSession* session, size_t index, OrtTypeInfo** out);
 void ort_release_type_info(const OrtApi* api, OrtTypeInfo* info);
 OrtStatus* ort_cast_type_info_to_tensor_info(const OrtApi* api, const OrtTypeInfo* info, const OrtTensorTypeAndShapeInfo** out);
 

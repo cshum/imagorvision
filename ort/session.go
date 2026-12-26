@@ -28,14 +28,15 @@ type SessionOptions struct {
 
 // Session wraps an ONNX Runtime OrtSession for concurrent CPU inference.
 type Session struct {
-	mu          sync.RWMutex
-	api         *C.OrtApi
-	session     *C.OrtSession
-	memInfo     *C.OrtMemoryInfo
-	closed      bool
-	inputNames  []string
-	inputShapes [][]int64
-	outputNames []string
+	mu           sync.RWMutex
+	api          *C.OrtApi
+	session      *C.OrtSession
+	memInfo      *C.OrtMemoryInfo
+	closed       bool
+	inputNames   []string
+	inputShapes  [][]int64
+	outputNames  []string
+	outputShapes [][]int64
 }
 
 func clampThreadCount(n int) C.int {
@@ -98,7 +99,7 @@ func newSession(
 		return nil, fmt.Errorf("ort: create cpu memory info: %w", err)
 	}
 
-	inNames, inShapes, outNames, err := queryIOMetadata(api, cSess)
+	inNames, inShapes, outNames, outShapes, err := queryIOMetadata(api, cSess)
 	if err != nil {
 		C.ort_release_memory_info(api, memInfo)
 		C.ort_release_session(api, cSess)
@@ -107,12 +108,13 @@ func newSession(
 	}
 
 	return &Session{
-		api:         api,
-		session:     cSess,
-		memInfo:     memInfo,
-		inputNames:  inNames,
-		inputShapes: inShapes,
-		outputNames: outNames,
+		api:          api,
+		session:      cSess,
+		memInfo:      memInfo,
+		inputNames:   inNames,
+		inputShapes:  inShapes,
+		outputNames:  outNames,
+		outputShapes: outShapes,
 	}, nil
 }
 
@@ -156,51 +158,69 @@ func NewSessionFromBytes(data []byte, opts SessionOptions) (*Session, error) {
 	})
 }
 
-func queryIOMetadata(api *C.OrtApi, sess *C.OrtSession) (inputs []string, inputShapes [][]int64, outputs []string, err error) {
+func queryIOMetadata(api *C.OrtApi, sess *C.OrtSession) (inputs []string, inputShapes [][]int64, outputs []string, outputShapes [][]int64, err error) {
 	var alloc *C.OrtAllocator
 	if err := statusErr(api, C.ort_get_allocator_with_default_options(api, &alloc)); err != nil {
-		return nil, nil, nil, fmt.Errorf("ort: get default allocator: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("ort: get default allocator: %w", err)
 	}
 
 	var inCount C.size_t
 	if err := statusErr(api, C.ort_session_get_input_count(api, sess, &inCount)); err != nil {
-		return nil, nil, nil, fmt.Errorf("ort: get input count: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("ort: get input count: %w", err)
 	}
 	inputs = make([]string, int(inCount))
 	inputShapes = make([][]int64, int(inCount))
 	for i := range int(inCount) {
 		var cname *C.char
 		if err := statusErr(api, C.ort_session_get_input_name(api, sess, C.size_t(i), alloc, &cname)); err != nil {
-			return nil, nil, nil, fmt.Errorf("ort: get input name %d: %w", i, err)
+			return nil, nil, nil, nil, fmt.Errorf("ort: get input name %d: %w", i, err)
 		}
 		inputs[i] = C.GoString(cname)
 		if err := statusErr(api, C.ort_allocator_free(api, alloc, unsafe.Pointer(cname))); err != nil {
-			return nil, nil, nil, fmt.Errorf("ort: free input name %d: %w", i, err)
+			return nil, nil, nil, nil, fmt.Errorf("ort: free input name %d: %w", i, err)
 		}
 
 		shape, err := queryInputShape(api, sess, i)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		inputShapes[i] = shape
 	}
 
 	var outCount C.size_t
 	if err := statusErr(api, C.ort_session_get_output_count(api, sess, &outCount)); err != nil {
-		return nil, nil, nil, fmt.Errorf("ort: get output count: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("ort: get output count: %w", err)
 	}
 	outputs = make([]string, int(outCount))
+	outputShapes = make([][]int64, int(outCount))
 	for i := range int(outCount) {
 		var cname *C.char
 		if err := statusErr(api, C.ort_session_get_output_name(api, sess, C.size_t(i), alloc, &cname)); err != nil {
-			return nil, nil, nil, fmt.Errorf("ort: get output name %d: %w", i, err)
+			return nil, nil, nil, nil, fmt.Errorf("ort: get output name %d: %w", i, err)
 		}
 		outputs[i] = C.GoString(cname)
 		if err := statusErr(api, C.ort_allocator_free(api, alloc, unsafe.Pointer(cname))); err != nil {
-			return nil, nil, nil, fmt.Errorf("ort: free output name %d: %w", i, err)
+			return nil, nil, nil, nil, fmt.Errorf("ort: free output name %d: %w", i, err)
 		}
+
+		shape, err := queryOutputShape(api, sess, i)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		outputShapes[i] = shape
 	}
-	return inputs, inputShapes, outputs, nil
+	return inputs, inputShapes, outputs, outputShapes, nil
+}
+
+func queryTensorShape(api *C.OrtApi, typeInfo *C.OrtTypeInfo) ([]int64, error) {
+	var tensorInfo *C.OrtTensorTypeAndShapeInfo
+	if err := statusErr(api, C.ort_cast_type_info_to_tensor_info(api, typeInfo, &tensorInfo)); err != nil {
+		return nil, fmt.Errorf("cast type info: %w", err)
+	}
+	if tensorInfo == nil {
+		return nil, nil
+	}
+	return readDimensions(api, tensorInfo)
 }
 
 func queryInputShape(api *C.OrtApi, sess *C.OrtSession, index int) ([]int64, error) {
@@ -210,19 +230,33 @@ func queryInputShape(api *C.OrtApi, sess *C.OrtSession, index int) ([]int64, err
 	}
 	defer C.ort_release_type_info(api, typeInfo)
 
-	var tensorInfo *C.OrtTensorTypeAndShapeInfo
-	if err := statusErr(api, C.ort_cast_type_info_to_tensor_info(api, typeInfo, &tensorInfo)); err != nil {
-		return nil, fmt.Errorf("ort: cast input type info %d: %w", index, err)
-	}
-	if tensorInfo == nil {
-		return nil, nil
-	}
-
-	shape, err := readDimensions(api, tensorInfo)
+	shape, err := queryTensorShape(api, typeInfo)
 	if err != nil {
 		return nil, fmt.Errorf("ort: input %d: %w", index, err)
 	}
 	return shape, nil
+}
+
+func queryOutputShape(api *C.OrtApi, sess *C.OrtSession, index int) ([]int64, error) {
+	var typeInfo *C.OrtTypeInfo
+	if err := statusErr(api, C.ort_session_get_output_type_info(api, sess, C.size_t(index), &typeInfo)); err != nil {
+		return nil, fmt.Errorf("ort: get output type info %d: %w", index, err)
+	}
+	defer C.ort_release_type_info(api, typeInfo)
+
+	shape, err := queryTensorShape(api, typeInfo)
+	if err != nil {
+		return nil, fmt.Errorf("ort: output %d: %w", index, err)
+	}
+	return shape, nil
+}
+
+func cloneShapes(shapes [][]int64) [][]int64 {
+	out := make([][]int64, len(shapes))
+	for i, sh := range shapes {
+		out[i] = slices.Clone(sh)
+	}
+	return out
 }
 
 // InputNames returns a copy of the model's input tensor names.
@@ -233,16 +267,18 @@ func (s *Session) InputNames() []string {
 // InputShapes returns a copy of the model's declared input tensor shapes.
 // Dynamic dimensions are represented as -1.
 func (s *Session) InputShapes() [][]int64 {
-	out := make([][]int64, len(s.inputShapes))
-	for i, sh := range s.inputShapes {
-		out[i] = slices.Clone(sh)
-	}
-	return out
+	return cloneShapes(s.inputShapes)
 }
 
 // OutputNames returns a copy of the model's output tensor names.
 func (s *Session) OutputNames() []string {
 	return slices.Clone(s.outputNames)
+}
+
+// OutputShapes returns a copy of the model's declared output tensor shapes.
+// Dynamic dimensions are represented as -1.
+func (s *Session) OutputShapes() [][]int64 {
+	return cloneShapes(s.outputShapes)
 }
 
 // Close releases the underlying ONNX Runtime session. It waits for in-flight

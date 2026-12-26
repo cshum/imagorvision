@@ -84,6 +84,10 @@ OrtStatus* ort_session_get_input_type_info(const OrtApi* api, const OrtSession* 
     return api->SessionGetInputTypeInfo(session, index, out);
 }
 
+OrtStatus* ort_session_get_output_type_info(const OrtApi* api, const OrtSession* session, size_t index, OrtTypeInfo** out) {
+    return api->SessionGetOutputTypeInfo(session, index, out);
+}
+
 void ort_release_type_info(const OrtApi* api, OrtTypeInfo* info) {
     if (info != NULL) {
         api->ReleaseTypeInfo(info);
