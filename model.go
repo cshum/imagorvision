@@ -1,8 +1,12 @@
 package imagoronnx
 
 import (
+	"bufio"
 	"fmt"
 	"math"
+	"os"
+	"slices"
+	"strings"
 
 	"github.com/cshum/imagor"
 	"github.com/cshum/imagoronnx/ort"
@@ -10,9 +14,10 @@ import (
 
 // SessionInfo describes the loaded ONNX model's input and output metadata.
 type SessionInfo struct {
-	InputNames  []string
-	InputShapes [][]int64
-	OutputNames []string
+	InputNames   []string
+	InputShapes  [][]int64
+	OutputNames  []string
+	OutputShapes [][]int64
 }
 
 // ModelConfigurator is an optional interface implemented by Models that inspect
@@ -31,6 +36,8 @@ type PreprocessMeta struct {
 	InputHeight   int
 	ScaleX        float64
 	ScaleY        float64
+	PadLeft       float64
+	PadTop        float64
 	BoxNormWidth  int
 	BoxNormHeight int
 }
@@ -118,4 +125,83 @@ func findTensor(outputs []ort.Tensor, name string) (ort.Tensor, bool) {
 		}
 	}
 	return ort.Tensor{}, false
+}
+
+func labelForID(labels []string, id int) string {
+	if id >= 0 && id < len(labels) {
+		return labels[id]
+	}
+	return fmt.Sprintf("class_%d", id)
+}
+
+func loadLabelsFile(path string) ([]string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("imagoronnx: open labels file %q: %w", path, err)
+	}
+	defer f.Close()
+
+	var labels []string
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line != "" {
+			labels = append(labels, line)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("imagoronnx: read labels file %q: %w", path, err)
+	}
+	if len(labels) == 0 {
+		return nil, fmt.Errorf("imagoronnx: labels file %q is empty", path)
+	}
+	return labels, nil
+}
+
+func normalizeClassSet(classes []string) map[string]struct{} {
+	var set map[string]struct{}
+	for _, raw := range classes {
+		for _, part := range strings.Split(raw, ",") {
+			trimmed := strings.ToLower(strings.TrimSpace(part))
+			if trimmed == "" {
+				continue
+			}
+			if set == nil {
+				set = make(map[string]struct{})
+			}
+			set[trimmed] = struct{}{}
+		}
+	}
+	return set
+}
+
+func classAllowed(classes map[string]struct{}, name string) bool {
+	if len(classes) == 0 {
+		return true
+	}
+	_, ok := classes[strings.ToLower(name)]
+	return ok
+}
+
+func configureSquareInputSize(prefix string, info SessionInfo, inputName string, configured bool, currentSize int) (int, error) {
+	shapeIdx := slices.Index(info.InputNames, inputName)
+	if shapeIdx < 0 && len(info.InputShapes) > 0 {
+		shapeIdx = 0
+	}
+	if shapeIdx >= 0 && shapeIdx < len(info.InputShapes) && len(info.InputShapes[shapeIdx]) == 4 {
+		h, w := info.InputShapes[shapeIdx][2], info.InputShapes[shapeIdx][3]
+		if h > 0 && w > 0 {
+			if h != w {
+				return 0, fmt.Errorf("%s: static non-square input shape %dx%d is not supported", prefix, w, h)
+			}
+			if configured {
+				if currentSize != int(w) {
+					return 0, fmt.Errorf("%s: configured input size %d does not match model static input size %d", prefix, currentSize, w)
+				}
+			} else {
+				return int(w), nil
+			}
+		}
+	}
+	return currentSize, nil
 }

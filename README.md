@@ -2,7 +2,7 @@
 
 `imagoronnx` is an ONNX Runtime detector plugin for [imagor](https://github.com/cshum/imagor). It runs CPU inference through the official ONNX Runtime C API and implements the imagor [`Detector`](https://github.com/cshum/imagor/blob/master/detector.go) interface.
 
-It includes an embedded YuNet face detector and an adapter for RT-DETR and D-FINE object detection models. Detected regions drive imagor smart cropping, `draw_detections()`, `redact()`, `redact_oval()`, and `/meta` responses.
+It includes an embedded YuNet face detector and object detection adapters for YOLO (`YOLOX`, `YOLOv8`, `YOLOv9`, `YOLO11`, `YOLOv5`, `YOLOv10`) as well as `RT-DETR` and `D-FINE`. Detected regions drive imagor smart cropping, `draw_detections()`, `redact()`, `redact_oval()`, and `/meta` responses.
 
 ## Quick start
 
@@ -38,20 +38,26 @@ Pass `-onnx-face-detector` to enable face detection using the embedded `models/f
 
 Pass `-onnx-face-model /path/to/yunet.onnx` to enable face detection with a custom YuNet export. Tune sensitivity with `-onnx-face-score-threshold` (default `0.6`) and `-onnx-face-iou-threshold` (default `0.3`).
 
-## Object detection with RT-DETR or D-FINE
+## Object detection (YOLO, RT-DETR, D-FINE)
 
-Pass `-onnx-object-model` with a path to an RT-DETR or D-FINE ONNX model. `RTDETRModel` detects both export formats at startup from the model's input and output tensors:
+Pass `-onnx-object-model` with a path to an ONNX object detection model. By default (`-onnx-object-type auto`), `AutoObjectModel` inspects the model's input and output tensors at startup and selects the matching adapter:
 
-- Official PyTorch `export_onnx.py` exports take `images` (`[1, 3, H, W]` RGB float32 in `[0, 1]`) and optional `orig_target_sizes` (`[1, 2]` int64 `[width, height]`), and output `labels`, `boxes`, and `scores`.
-- Hugging Face and Optimum exports take `pixel_values` (`[1, 3, H, W]` RGB float32 in `[0, 1]`), and output `logits` and `pred_boxes`.
+- **YOLOX**: top-left BGR `[0, 255]` letterboxing with pad value `114`, multi-stride grid decoding (`[1, N, 5+C]`), and class-aware NMS.
+- **YOLOv8 / YOLOv9 / YOLO11 / YOLO12**: centered RGB `[0, 1]` letterboxing, anchor-free decoding (`[1, 4+C, N]` or transposed `[1, N, 4+C]`), and class-aware NMS.
+- **YOLOv5**: centered RGB `[0, 1]` letterboxing, multi-anchor decoding (`[1, N, 5+C]`), and class-aware NMS.
+- **YOLOv10**: centered RGB `[0, 1]` letterboxing and end-to-end NMS-free decoding (`[1, N, 6]`).
+- **RT-DETR / D-FINE**: supports both official PyTorch `export_onnx.py` outputs (`labels`, `boxes`, `scores` with optional `orig_target_sizes` input) and Hugging Face / Optimum outputs (`logits`, `pred_boxes` with `pixel_values` input).
+
+Pass `-onnx-object-type` to force a specific architecture (`auto`, `rtdetr`, `dfine`, `yolox`, `yolov8`, `yolov9`, `yolo11`, `yolov5`, `yolov10`).
 
 ```bash
 docker run -p 8000:8000 \
   -v /path/to/models:/models:ro \
   ghcr.io/cshum/imagoronnx \
   -imagor-unsafe \
-  -onnx-object-model /models/dfine_s_coco.onnx \
-  -onnx-object-score-threshold 0.5 \
+  -onnx-object-model /models/yolo11n.onnx \
+  -onnx-object-score-threshold 0.25 \
+  -onnx-object-iou-threshold 0.45 \
   -onnx-object-classes person,dog,cat
 ```
 
@@ -67,10 +73,12 @@ Flags specific to `imagoronnx` and their environment variable equivalents are li
 | `-onnx-face-model` | `ONNX_FACE_MODEL` | `""` | Custom YuNet ONNX file path. Setting this enables face detection; empty uses the embedded model when `-onnx-face-detector` is set. |
 | `-onnx-face-score-threshold` | `ONNX_FACE_SCORE_THRESHOLD` | `0.6` | Minimum face confidence score in `[0, 1]`. |
 | `-onnx-face-iou-threshold` | `ONNX_FACE_IOU_THRESHOLD` | `0.3` | IoU threshold for face non-maximum suppression. |
-| `-onnx-object-model` | `ONNX_OBJECT_MODEL` | `""` | Path to an RT-DETR or D-FINE ONNX model. |
+| `-onnx-object-model` | `ONNX_OBJECT_MODEL` | `""` | Path to an ONNX object detection model (YOLO, RT-DETR, or D-FINE). |
+| `-onnx-object-type` | `ONNX_OBJECT_TYPE` | `"auto"` | Object detection model type (`auto`, `rtdetr`, `dfine`, `yolox`, `yolov8`, `yolov9`, `yolo11`, `yolov5`, `yolov10`). |
 | `-onnx-object-labels` | `ONNX_OBJECT_LABELS` | `""` | Path to a newline-delimited class labels file (defaults to COCO-80). |
 | `-onnx-object-input-size` | `ONNX_OBJECT_INPUT_SIZE` | `0` | Square input dimension in pixels (`0` auto-detects static model shape or defaults to `640`). |
 | `-onnx-object-score-threshold` | `ONNX_OBJECT_SCORE_THRESHOLD` | `0.5` | Minimum object confidence score in `[0, 1]`. |
+| `-onnx-object-iou-threshold` | `ONNX_OBJECT_IOU_THRESHOLD` | `0.45` | IoU threshold for YOLO object non-maximum suppression in `[0, 1]`. |
 | `-onnx-object-classes` | `ONNX_OBJECT_CLASSES` | `""` | Comma-separated class allowlist (case-insensitive). |
 | `-onnx-threads` | `ONNX_THREADS` | `1` | ONNX Runtime intra-op thread count per session. |
 | `-onnx-cache-size` | `ONNX_CACHE_SIZE` | `0` | Per-detector result cache capacity in entries. `0` disables caching. |
@@ -116,15 +124,15 @@ faceDetector := imagoronnx.NewDetector(
 )
 
 objectDetector := imagoronnx.NewDetector(
-	imagoronnx.NewRTDETRModel(
-		imagoronnx.WithRTDETRScoreThreshold(0.5),
-		imagoronnx.WithRTDETRClasses("person", "car"),
+	imagoronnx.NewYOLOModel(
+		imagoronnx.WithYOLOScoreThreshold(0.25),
+		imagoronnx.WithYOLOClasses("person", "car"),
 	),
-	imagoronnx.WithModelPath("/models/dfine_s_coco.onnx"),
+	imagoronnx.WithModelPath("/models/yolo11n.onnx"),
 )
 ```
 
-For default model settings, use the convenience constructors `imagoronnx.NewYuNetDetector(...)` and `imagoronnx.NewRTDETRDetector(modelPath, ...)`.
+For default model settings, use the convenience constructors `imagoronnx.NewYuNetDetector(...)`, `imagoronnx.NewYOLODetector(modelPath, ...)`, and `imagoronnx.NewRTDETRDetector(modelPath, ...)`. Use `imagoronnx.NewAutoObjectModel(rtdetr, yolo)` to auto-detect between RT-DETR/D-FINE and YOLO at startup.
 
 Implement the `imagoronnx.Model` interface (and optionally `imagoronnx.ModelConfigurator`) and pass it to `imagoronnx.NewDetector` to integrate custom ONNX detection architectures without writing cgo code.
 

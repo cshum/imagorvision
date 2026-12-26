@@ -1,7 +1,7 @@
 package imagoronnx
 
 // cocoLabels lists the 80 standard COCO object detection class names in
-// 0-indexed order used by RT-DETR and D-FINE models.
+// 0-indexed order used by YOLO, RT-DETR, and D-FINE models.
 var cocoLabels = []string{
 	"person",
 	"bicycle",

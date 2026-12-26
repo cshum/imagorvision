@@ -92,3 +92,67 @@ func pixelsToNCHW(src []byte, srcW, srcH, bands, dstW, dstH int, bgr bool, scale
 	}
 	return out
 }
+
+// letterboxToNCHW resizes row-major sRGB(A) pixels preserving aspect ratio to
+// fit within (dstW, dstH), fills the remaining area with padVal, and writes an
+// NCHW float32 tensor of shape [1, 3, dstH, dstW].
+//
+// When centered is true, the resized image is centered in the canvas (used by
+// YOLOv5/v8/v10); when false, it is placed at the top-left corner (used by
+// YOLOX). When bgr is true, channels are written in B, G, R order; otherwise
+// R, G, B. All values (including padding) are multiplied by scale.
+func letterboxToNCHW(src []byte, srcW, srcH, bands, dstW, dstH int, padVal byte, centered, bgr bool, scale float32) ([]float32, PreprocessMeta) {
+	r := math.Min(float64(dstW)/float64(srcW), float64(dstH)/float64(srcH))
+	scaledW := max(1, min(dstW, int(math.Round(float64(srcW)*r))))
+	scaledH := max(1, min(dstH, int(math.Round(float64(srcH)*r))))
+
+	padLeft, padTop := 0, 0
+	if centered {
+		padLeft = (dstW - scaledW) / 2
+		padTop = (dstH - scaledH) / 2
+	}
+
+	resized := src
+	resizedBands := bands
+	if scaledW != srcW || scaledH != srcH {
+		resized = resizeBilinearRGB(src, srcW, srcH, bands, scaledW, scaledH)
+		resizedBands = 3
+	}
+
+	plane := dstW * dstH
+	out := make([]float32, 3*plane)
+	if fill := float32(padVal) * scale; fill != 0 {
+		for i := range out {
+			out[i] = fill
+		}
+	}
+
+	c0, c1, c2 := 0, 1, 2
+	if bgr {
+		c0, c1, c2 = 2, 1, 0
+	}
+
+	for y := range scaledH {
+		srcRow := y * scaledW * resizedBands
+		dstRow := (y+padTop)*dstW + padLeft
+		for x := range scaledW {
+			si := srcRow + x*resizedBands
+			di := dstRow + x
+			out[di] = float32(resized[si+c0]) * scale
+			out[plane+di] = float32(resized[si+c1]) * scale
+			out[2*plane+di] = float32(resized[si+c2]) * scale
+		}
+	}
+
+	meta := PreprocessMeta{
+		SrcWidth:    srcW,
+		SrcHeight:   srcH,
+		InputWidth:  dstW,
+		InputHeight: dstH,
+		ScaleX:      float64(scaledW) / float64(srcW),
+		ScaleY:      float64(scaledH) / float64(srcH),
+		PadLeft:     float64(padLeft),
+		PadTop:      float64(padTop),
+	}
+	return out, meta
+}

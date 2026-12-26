@@ -1,6 +1,8 @@
 package imagoronnx
 
 import (
+	"context"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -68,6 +70,7 @@ func TestConfig(t *testing.T) {
 			"-onnx-object-labels", "/models/labels.txt",
 			"-onnx-object-input-size", "512",
 			"-onnx-object-score-threshold", "0.45",
+			"-onnx-object-iou-threshold", "0.35",
 			"-onnx-object-classes", "person,car",
 			"-onnx-threads", "2",
 			"-onnx-cache-size", "250",
@@ -94,14 +97,25 @@ func TestConfig(t *testing.T) {
 		assert.Equal(t, 2, objDet.intraOpThreads)
 		assert.Equal(t, 250, objDet.cacheSize)
 		assert.Equal(t, 30*time.Minute, objDet.cacheTTL)
-		objModel := objDet.model.(*RTDETRModel)
-		assert.Equal(t, "/models/labels.txt", objModel.labelsFile)
-		assert.Equal(t, 512, objModel.inputSize)
-		assert.True(t, objModel.inputSizeConfigured)
-		assert.Equal(t, 0.45, objModel.scoreThreshold)
-		assert.Contains(t, objModel.classes, "person")
-		assert.Contains(t, objModel.classes, "car")
-		assert.Len(t, objModel.classes, 2)
+		autoModel, ok := objDet.model.(*AutoObjectModel)
+		require.True(t, ok)
+		assert.Equal(t, "/models/labels.txt", autoModel.rtdetr.labelsFile)
+		assert.Equal(t, 512, autoModel.rtdetr.inputSize)
+		assert.True(t, autoModel.rtdetr.inputSizeConfigured)
+		assert.Equal(t, 0.45, autoModel.rtdetr.scoreThreshold)
+		assert.Contains(t, autoModel.rtdetr.classes, "person")
+		assert.Contains(t, autoModel.rtdetr.classes, "car")
+		assert.Len(t, autoModel.rtdetr.classes, 2)
+
+		assert.Equal(t, YOLOAuto, autoModel.yolo.yoloType)
+		assert.Equal(t, "/models/labels.txt", autoModel.yolo.labelsFile)
+		assert.Equal(t, 512, autoModel.yolo.inputSize)
+		assert.True(t, autoModel.yolo.inputSizeConfigured)
+		assert.Equal(t, 0.45, autoModel.yolo.scoreThreshold)
+		assert.Equal(t, 0.35, autoModel.yolo.iouThreshold)
+		assert.Contains(t, autoModel.yolo.classes, "person")
+		assert.Contains(t, autoModel.yolo.classes, "car")
+		assert.Len(t, autoModel.yolo.classes, 2)
 	})
 
 	t.Run("object model omits explicit input size by default for static shape auto-adoption", func(t *testing.T) {
@@ -113,8 +127,74 @@ func TestConfig(t *testing.T) {
 		require.Len(t, proc.Detectors, 1)
 
 		objDet := proc.Detectors[0].(*Detector)
-		objModel := objDet.model.(*RTDETRModel)
-		assert.Equal(t, 640, objModel.inputSize)
-		assert.False(t, objModel.inputSizeConfigured)
+		autoModel := objDet.model.(*AutoObjectModel)
+		assert.Equal(t, 640, autoModel.rtdetr.inputSize)
+		assert.False(t, autoModel.rtdetr.inputSizeConfigured)
+		assert.Equal(t, 0.5, autoModel.rtdetr.scoreThreshold)
+		assert.Equal(t, 640, autoModel.yolo.inputSize)
+		assert.False(t, autoModel.yolo.inputSizeConfigured)
+		assert.Equal(t, 0.5, autoModel.yolo.scoreThreshold)
+		assert.Equal(t, 0.45, autoModel.yolo.iouThreshold)
 	})
+
+	t.Run("explicit object types select the matching model adapter", func(t *testing.T) {
+		cases := []struct {
+			flagVal  string
+			wantYOLO *YOLOType
+		}{
+			{flagVal: "rtdetr"},
+			{flagVal: "dfine"},
+			{flagVal: "yolox", wantYOLO: ptrYOLOType(YOLOX)},
+			{flagVal: "yolov8", wantYOLO: ptrYOLOType(YOLOv8)},
+			{flagVal: "yolov9", wantYOLO: ptrYOLOType(YOLOv8)},
+			{flagVal: "yolo11", wantYOLO: ptrYOLOType(YOLOv8)},
+			{flagVal: "yolov5", wantYOLO: ptrYOLOType(YOLOv5)},
+			{flagVal: "yolov10", wantYOLO: ptrYOLOType(YOLOv10)},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.flagVal, func(t *testing.T) {
+				srv := config.CreateServer([]string{
+					"-onnx-object-model", "/models/model.onnx",
+					"-onnx-object-type", tc.flagVal,
+				}, vipsconfig.WithVips, WithONNX)
+				app := srv.App.(*imagor.Imagor)
+				proc := app.Processors[0].(*vipsprocessor.Processor)
+				require.Len(t, proc.Detectors, 1)
+				objDet := proc.Detectors[0].(*Detector)
+
+				if tc.wantYOLO == nil {
+					_, ok := objDet.model.(*RTDETRModel)
+					assert.True(t, ok)
+				} else {
+					ym, ok := objDet.model.(*YOLOModel)
+					require.True(t, ok)
+					assert.Equal(t, *tc.wantYOLO, ym.yoloType)
+				}
+			})
+		}
+	})
+
+	t.Run("unknown object type fails fast at Startup", func(t *testing.T) {
+		modelPath, err := filepath.Abs("models/face_detection_yunet_2023mar.onnx")
+		require.NoError(t, err)
+
+		srv := config.CreateServer([]string{
+			"-onnx-object-model", modelPath,
+			"-onnx-object-type", "bogus",
+		}, vipsconfig.WithVips, WithONNX)
+		app := srv.App.(*imagor.Imagor)
+		proc := app.Processors[0].(*vipsprocessor.Processor)
+		require.Len(t, proc.Detectors, 1)
+
+		err = proc.Detectors[0].Startup(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "bogus")
+		assert.Contains(t, err.Error(), "yolox")
+		assert.Contains(t, err.Error(), "rtdetr")
+	})
+}
+
+func ptrYOLOType(t YOLOType) *YOLOType {
+	return &t
 }

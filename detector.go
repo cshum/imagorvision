@@ -73,6 +73,17 @@ func NewRTDETRDetector(modelPath string, opts ...Option) *Detector {
 	return NewDetector(NewRTDETRModel(), allOpts...)
 }
 
+// NewYOLODetector creates an object Detector for a YOLO ONNX model
+// (YOLOX, YOLOv8/YOLOv9/YOLO11, YOLOv5, or YOLOv10) with automatic variant
+// detection and default YOLO parameters. Use NewDetector(NewYOLOModel(...),
+// WithModelPath(modelPath), ...) to customize model options.
+func NewYOLODetector(modelPath string, opts ...Option) *Detector {
+	allOpts := make([]Option, 0, len(opts)+1)
+	allOpts = append(allOpts, WithModelPath(modelPath))
+	allOpts = append(allOpts, opts...)
+	return NewDetector(NewYOLOModel(), allOpts...)
+}
+
 // Startup initializes the ONNX Runtime session and optional result cache.
 // Calling Startup on an already started Detector is a no-op.
 func (d *Detector) Startup(_ context.Context) error {
@@ -109,9 +120,10 @@ func (d *Detector) Startup(_ context.Context) error {
 
 	if cfg, ok := d.model.(ModelConfigurator); ok {
 		info := SessionInfo{
-			InputNames:  sess.InputNames(),
-			InputShapes: sess.InputShapes(),
-			OutputNames: sess.OutputNames(),
+			InputNames:   sess.InputNames(),
+			InputShapes:  sess.InputShapes(),
+			OutputNames:  sess.OutputNames(),
+			OutputShapes: sess.OutputShapes(),
 		}
 		if err := cfg.Configure(info); err != nil {
 			_ = sess.Close()

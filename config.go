@@ -12,6 +12,7 @@ package imagoronnx
 
 import (
 	"flag"
+	"strings"
 
 	"github.com/cshum/imagor"
 	"go.uber.org/zap"
@@ -34,13 +35,17 @@ func WithONNX(fs *flag.FlagSet, cb func() (*zap.Logger, bool)) imagor.Option {
 		"intersection-over-union threshold for face NMS")
 
 	objectModel := fs.String("onnx-object-model", "",
-		"path to an RT-DETR or D-FINE ONNX object detection model")
+		"path to an ONNX object detection model (RT-DETR, D-FINE, YOLOX, YOLOv8/YOLOv9/YOLO11, YOLOv5, or YOLOv10)")
+	objectType := fs.String("onnx-object-type", "auto",
+		"object detection model architecture (auto, rtdetr, dfine, yolox, yolov8, yolov9, yolo11, yolov5, yolov10)")
 	objectLabels := fs.String("onnx-object-labels", "",
 		"optional path to a newline-delimited class labels file (defaults to COCO-80)")
 	objectInputSize := fs.Int("onnx-object-input-size", 0,
 		"square input size in pixels for the object detection model (0 auto-detects from model or defaults to 640)")
 	objectScoreThreshold := fs.Float64("onnx-object-score-threshold", 0.5,
 		"minimum object detection confidence score in [0, 1]")
+	objectIoUThreshold := fs.Float64("onnx-object-iou-threshold", 0.45,
+		"intersection-over-union threshold for YOLO object NMS in [0, 1]")
 	objectClasses := fs.String("onnx-object-classes", "",
 		"optional comma-separated class name allowlist for object detection")
 
@@ -77,21 +82,77 @@ func WithONNX(fs *flag.FlagSet, cb func() (*zap.Logger, bool)) imagor.Option {
 	}
 
 	if *objectModel != "" {
-		modelOpts := []RTDETROption{
-			WithRTDETRScoreThreshold(*objectScoreThreshold),
-		}
-		if *objectInputSize > 0 {
-			modelOpts = append(modelOpts, WithRTDETRInputSize(*objectInputSize))
-		}
-		if *objectLabels != "" {
-			modelOpts = append(modelOpts, WithRTDETRLabelsFile(*objectLabels))
-		}
-		if *objectClasses != "" {
-			modelOpts = append(modelOpts, WithRTDETRClasses(*objectClasses))
-		}
+		objModel := buildObjectModel(
+			*objectType,
+			*objectInputSize,
+			*objectScoreThreshold,
+			*objectIoUThreshold,
+			*objectLabels,
+			*objectClasses,
+		)
 		opts := append([]Option{WithModelPath(*objectModel)}, sharedOpts...)
-		detectors = append(detectors, NewDetector(NewRTDETRModel(modelOpts...), opts...))
+		detectors = append(detectors, NewDetector(objModel, opts...))
 	}
 
 	return imagor.WithDetectors(detectors...)
+}
+
+func buildObjectModel(
+	rawType string,
+	inputSize int,
+	scoreThreshold float64,
+	iouThreshold float64,
+	labelsFile string,
+	classes string,
+) Model {
+	newRTDETR := func() *RTDETRModel {
+		opts := []RTDETROption{
+			WithRTDETRScoreThreshold(scoreThreshold),
+		}
+		if inputSize > 0 {
+			opts = append(opts, WithRTDETRInputSize(inputSize))
+		}
+		if labelsFile != "" {
+			opts = append(opts, WithRTDETRLabelsFile(labelsFile))
+		}
+		if classes != "" {
+			opts = append(opts, WithRTDETRClasses(classes))
+		}
+		return NewRTDETRModel(opts...)
+	}
+
+	newYOLO := func(t YOLOType) *YOLOModel {
+		opts := []YOLOOption{
+			WithYOLOType(t),
+			WithYOLOScoreThreshold(scoreThreshold),
+			WithYOLOIoUThreshold(iouThreshold),
+		}
+		if inputSize > 0 {
+			opts = append(opts, WithYOLOInputSize(inputSize))
+		}
+		if labelsFile != "" {
+			opts = append(opts, WithYOLOLabelsFile(labelsFile))
+		}
+		if classes != "" {
+			opts = append(opts, WithYOLOClasses(classes))
+		}
+		return NewYOLOModel(opts...)
+	}
+
+	switch strings.ToLower(strings.TrimSpace(rawType)) {
+	case "", "auto":
+		return NewAutoObjectModel(newRTDETR(), newYOLO(YOLOAuto))
+	case "rtdetr", "dfine":
+		return newRTDETR()
+	case "yolox":
+		return newYOLO(YOLOX)
+	case "yolov8", "yolov9", "yolo11", "yolo12":
+		return newYOLO(YOLOv8)
+	case "yolov5":
+		return newYOLO(YOLOv5)
+	case "yolov10":
+		return newYOLO(YOLOv10)
+	default:
+		return &invalidObjectModel{err: newInvalidObjectTypeError(rawType)}
+	}
 }

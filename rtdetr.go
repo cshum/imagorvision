@@ -1,14 +1,11 @@
 package imagoronnx
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"math"
-	"os"
 	"slices"
 	"sort"
-	"strings"
 
 	"github.com/cshum/imagor"
 	"github.com/cshum/imagoronnx/ort"
@@ -143,25 +140,11 @@ func (m *RTDETRModel) Configure(info SessionInfo) error {
 
 	m.inputName = detectRTDETRInputName(m.schema, info.InputNames)
 
-	shapeIdx := slices.Index(info.InputNames, m.inputName)
-	if shapeIdx < 0 && len(info.InputShapes) > 0 {
-		shapeIdx = 0
+	inputSize, err := configureSquareInputSize("rtdetr", info, m.inputName, m.inputSizeConfigured, m.inputSize)
+	if err != nil {
+		return err
 	}
-	if shapeIdx >= 0 && shapeIdx < len(info.InputShapes) && len(info.InputShapes[shapeIdx]) == 4 {
-		h, w := info.InputShapes[shapeIdx][2], info.InputShapes[shapeIdx][3]
-		if h > 0 && w > 0 {
-			if h != w {
-				return fmt.Errorf("rtdetr: static non-square input shape %dx%d is not supported", w, h)
-			}
-			if m.inputSizeConfigured {
-				if m.inputSize != int(w) {
-					return fmt.Errorf("rtdetr: configured input size %d does not match model static input size %d", m.inputSize, w)
-				}
-			} else {
-				m.inputSize = int(w)
-			}
-		}
-	}
+	m.inputSize = inputSize
 
 	if m.schema == rtdetrSchemaPostprocessed && m.includeOrigSizes == nil {
 		hasOrig := slices.Contains(info.InputNames, "orig_target_sizes")
@@ -337,11 +320,9 @@ func (m *RTDETRModel) decodePostprocessed(outputs []ort.Tensor, meta PreprocessM
 			labelID = int(math.Round(rawLabel))
 		}
 
-		name := m.labelForID(labelID)
-		if len(m.classes) > 0 {
-			if _, ok := m.classes[strings.ToLower(name)]; !ok {
-				continue
-			}
+		name := labelForID(m.labels, labelID)
+		if !classAllowed(m.classes, name) {
+			continue
 		}
 
 		bOff := i * 4
@@ -422,11 +403,9 @@ func (m *RTDETRModel) decodeLogits(outputs []ort.Tensor) ([]imagor.DetectorRegio
 				continue
 			}
 
-			name := m.labelForID(c)
-			if len(m.classes) > 0 {
-				if _, ok := m.classes[strings.ToLower(name)]; !ok {
-					continue
-				}
+			name := labelForID(m.labels, c)
+			if !classAllowed(m.classes, name) {
+				continue
 			}
 
 			if region, ok := normalizeRegion(left, top, right, bottom, score, name); ok {
@@ -447,52 +426,4 @@ func sigmoid(x float64) float64 {
 	}
 	e := math.Exp(x)
 	return e / (1.0 + e)
-}
-
-func (m *RTDETRModel) labelForID(id int) string {
-	if id >= 0 && id < len(m.labels) {
-		return m.labels[id]
-	}
-	return fmt.Sprintf("class_%d", id)
-}
-
-func loadLabelsFile(path string) ([]string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("rtdetr: open labels file %q: %w", path, err)
-	}
-	defer f.Close()
-
-	var labels []string
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line != "" {
-			labels = append(labels, line)
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("rtdetr: read labels file %q: %w", path, err)
-	}
-	if len(labels) == 0 {
-		return nil, fmt.Errorf("rtdetr: labels file %q is empty", path)
-	}
-	return labels, nil
-}
-
-func normalizeClassSet(classes []string) map[string]struct{} {
-	var set map[string]struct{}
-	for _, raw := range classes {
-		for _, part := range strings.Split(raw, ",") {
-			trimmed := strings.ToLower(strings.TrimSpace(part))
-			if trimmed == "" {
-				continue
-			}
-			if set == nil {
-				set = make(map[string]struct{})
-			}
-			set[trimmed] = struct{}{}
-		}
-	}
-	return set
 }
