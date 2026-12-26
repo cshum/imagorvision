@@ -169,4 +169,3 @@ jobs:
           build-args: |
             BASE_IMAGE=${{ env.IMAGOR_BASE_IMAGE }}-mozjpeg
             DEV_BASE_IMAGE=${{ env.IMAGOR_BASE_IMAGE }}-mozjpeg-dev
-            ENABLE_MOZJPEG=true
