@@ -132,6 +132,81 @@ func TestRTDETRConfigure(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, m.useOrigSizes())
 	})
+
+	t.Run("detects Hugging Face logits schema and pixel_values input", func(t *testing.T) {
+		m := NewRTDETRModel(WithRTDETRIncludeOrigSizes(true))
+		err := m.Configure(SessionInfo{
+			InputNames:  []string{"pixel_values"},
+			InputShapes: [][]int64{{1, 3, 512, 512}},
+			OutputNames: []string{"logits", "pred_boxes"},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"logits", "pred_boxes"}, m.OutputNames())
+		assert.Equal(t, 512, m.inputSize)
+		assert.False(t, m.useOrigSizes())
+
+		tensors, _, err := m.Prepare(make([]byte, 4*4*3), 4, 4, 3)
+		require.NoError(t, err)
+		require.Len(t, tensors, 1)
+		assert.Equal(t, "pixel_values", tensors[0].Name)
+		assert.Equal(t, []int64{1, 3, 512, 512}, tensors[0].Shape)
+	})
+
+	t.Run("detects postprocessed schema and custom non-orig input name", func(t *testing.T) {
+		m := NewRTDETRModel()
+		err := m.Configure(SessionInfo{
+			InputNames:  []string{"orig_target_sizes", "input_img"},
+			InputShapes: [][]int64{{1, 2}, {1, 3, 480, 480}},
+			OutputNames: []string{"labels", "boxes", "scores"},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"labels", "boxes", "scores"}, m.OutputNames())
+		assert.Equal(t, 480, m.inputSize)
+		assert.True(t, m.useOrigSizes())
+
+		tensors, _, err := m.Prepare(make([]byte, 4*4*3), 4, 4, 3)
+		require.NoError(t, err)
+		require.Len(t, tensors, 2)
+		assert.Equal(t, "input_img", tensors[0].Name)
+		assert.Equal(t, "orig_target_sizes", tensors[1].Name)
+	})
+
+	t.Run("logits schema falls back to images or first input name", func(t *testing.T) {
+		mImages := NewRTDETRModel(WithRTDETRInputSize(4))
+		err := mImages.Configure(SessionInfo{
+			InputNames:  []string{"other", "images"},
+			InputShapes: [][]int64{{1, 2}, {1, 3, -1, -1}},
+			OutputNames: []string{"logits", "pred_boxes"},
+		})
+		require.NoError(t, err)
+		tensors, _, err := mImages.Prepare(make([]byte, 4*4*3), 4, 4, 3)
+		require.NoError(t, err)
+		require.Len(t, tensors, 1)
+		assert.Equal(t, "images", tensors[0].Name)
+
+		mFirst := NewRTDETRModel(WithRTDETRInputSize(4))
+		err = mFirst.Configure(SessionInfo{
+			InputNames:  []string{"input_tensor"},
+			InputShapes: [][]int64{{1, 3, 4, 4}},
+			OutputNames: []string{"logits", "pred_boxes"},
+		})
+		require.NoError(t, err)
+		tensors, _, err = mFirst.Prepare(make([]byte, 4*4*3), 4, 4, 3)
+		require.NoError(t, err)
+		require.Len(t, tensors, 1)
+		assert.Equal(t, "input_tensor", tensors[0].Name)
+	})
+
+	t.Run("rejects unsupported output tensor names", func(t *testing.T) {
+		m := NewRTDETRModel()
+		err := m.Configure(SessionInfo{
+			InputNames:  []string{"images"},
+			InputShapes: [][]int64{{1, 3, 640, 640}},
+			OutputNames: []string{"output0"},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "output0")
+	})
 }
 
 func TestRTDETRDecode(t *testing.T) {
@@ -274,5 +349,173 @@ func TestRTDETRDecode(t *testing.T) {
 
 		_, err = loadLabelsFile(filepath.Join(dir, "missing.txt"))
 		assert.Error(t, err)
+	})
+}
+
+func TestRTDETRDecodeLogits(t *testing.T) {
+	meta := PreprocessMeta{
+		SrcWidth:    1000,
+		SrcHeight:   500,
+		InputWidth:  640,
+		InputHeight: 640,
+	}
+
+	newLogitsModel := func(t *testing.T, opts ...RTDETROption) *RTDETRModel {
+		t.Helper()
+		m := NewRTDETRModel(opts...)
+		require.NoError(t, m.Configure(SessionInfo{
+			InputNames:  []string{"pixel_values"},
+			InputShapes: [][]int64{{1, 3, 640, 640}},
+			OutputNames: []string{"logits", "pred_boxes"},
+		}))
+		return m
+	}
+
+	t.Run("sigmoid scoring, cxcywh to xyxy, clamping, non-finite skipping, and sorting", func(t *testing.T) {
+		m := newLogitsModel(t,
+			WithRTDETRScoreThreshold(0.5),
+			WithRTDETRLabels([]string{"person", "bicycle", "car"}),
+		)
+
+		// 4 queries x 3 classes:
+		// q0: class 0 logit=1.0 (sigmoid ~0.7311), class 2 logit=-2.0 (<0.5), box [0.5, 0.5, 0.4, 0.2] -> [0.3, 0.4, 0.7, 0.6]
+		// q1: class 2 logit=3.0 (sigmoid ~0.9526), class 1 logit=NaN, box [0.1, 0.9, 0.4, 0.4] -> clamped [0.0, 0.7, 0.3, 1.0]
+		// q2: class 0 logit=+Inf (skipped), class 1 logit=0.0 (sigmoid 0.5), box [0.5, 0.5, 0.2, 0.2] -> [0.4, 0.4, 0.6, 0.6]
+		// q3: class 0 logit=5.0, box has NaN -> skipped
+		outputs := []ort.Tensor{
+			{
+				Name:  "logits",
+				Shape: []int64{1, 4, 3},
+				Float32: []float32{
+					1.0, -1000.0, -2.0,
+					-1.0, float32(math.NaN()), 3.0,
+					float32(math.Inf(1)), 0.0, -3.0,
+					5.0, -5.0, -5.0,
+				},
+			},
+			{
+				Name:  "pred_boxes",
+				Shape: []int64{1, 4, 4},
+				Float32: []float32{
+					0.5, 0.5, 0.4, 0.2,
+					0.1, 0.9, 0.4, 0.4,
+					0.5, 0.5, 0.2, 0.2,
+					float32(math.NaN()), 0.5, 0.2, 0.2,
+				},
+			},
+		}
+
+		regions, err := m.Decode(outputs, meta)
+		require.NoError(t, err)
+		require.Len(t, regions, 3)
+
+		assert.Equal(t, "car", regions[0].Name)
+		assert.InDelta(t, 1.0/(1.0+math.Exp(-3.0)), regions[0].Score, 1e-4)
+		assert.InDelta(t, 0.0, regions[0].Left, 1e-6)
+		assert.InDelta(t, 0.7, regions[0].Top, 1e-6)
+		assert.InDelta(t, 0.3, regions[0].Right, 1e-6)
+		assert.InDelta(t, 1.0, regions[0].Bottom, 1e-6)
+
+		assert.Equal(t, "person", regions[1].Name)
+		assert.InDelta(t, 1.0/(1.0+math.Exp(-1.0)), regions[1].Score, 1e-4)
+		assert.InDelta(t, 0.3, regions[1].Left, 1e-6)
+		assert.InDelta(t, 0.4, regions[1].Top, 1e-6)
+		assert.InDelta(t, 0.7, regions[1].Right, 1e-6)
+		assert.InDelta(t, 0.6, regions[1].Bottom, 1e-6)
+
+		assert.Equal(t, "bicycle", regions[2].Name)
+		assert.InDelta(t, 0.5, regions[2].Score, 1e-4)
+		assert.InDelta(t, 0.4, regions[2].Left, 1e-6)
+		assert.InDelta(t, 0.4, regions[2].Top, 1e-6)
+		assert.InDelta(t, 0.6, regions[2].Right, 1e-6)
+		assert.InDelta(t, 0.6, regions[2].Bottom, 1e-6)
+	})
+
+	t.Run("2D logits shape and class allowlist", func(t *testing.T) {
+		m := newLogitsModel(t,
+			WithRTDETRScoreThreshold(0.5),
+			WithRTDETRLabels([]string{"Person", "Dog"}),
+			WithRTDETRClasses(" dog "),
+		)
+		outputs := []ort.Tensor{
+			{
+				Name:    "logits",
+				Shape:   []int64{2, 2},
+				Float32: []float32{4.0, -4.0, -4.0, 2.0},
+			},
+			{
+				Name:    "pred_boxes",
+				Shape:   []int64{2, 4},
+				Float32: []float32{0.5, 0.5, 0.2, 0.2, 0.25, 0.5, 0.1, 0.2},
+			},
+		}
+
+		regions, err := m.Decode(outputs, meta)
+		require.NoError(t, err)
+		require.Len(t, regions, 1)
+		assert.Equal(t, "Dog", regions[0].Name)
+		assert.InDelta(t, 1.0/(1.0+math.Exp(-2.0)), regions[0].Score, 1e-4)
+		assert.InDelta(t, 0.2, regions[0].Left, 1e-6)
+		assert.InDelta(t, 0.4, regions[0].Top, 1e-6)
+		assert.InDelta(t, 0.3, regions[0].Right, 1e-6)
+		assert.InDelta(t, 0.6, regions[0].Bottom, 1e-6)
+	})
+
+	t.Run("returns errors for missing tensors, wrong dtype, or invalid shapes", func(t *testing.T) {
+		m := newLogitsModel(t)
+
+		cases := []struct {
+			name    string
+			outputs []ort.Tensor
+		}{
+			{
+				name: "missing pred_boxes",
+				outputs: []ort.Tensor{
+					{Name: "logits", Shape: []int64{1, 1, 2}, Float32: []float32{1, 2}},
+				},
+			},
+			{
+				name: "non-float32 logits",
+				outputs: []ort.Tensor{
+					{Name: "logits", Shape: []int64{1, 1, 2}, Int64: []int64{1, 2}},
+					{Name: "pred_boxes", Shape: []int64{1, 1, 4}, Float32: []float32{0.5, 0.5, 0.2, 0.2}},
+				},
+			},
+			{
+				name: "unsupported 1D logits shape",
+				outputs: []ort.Tensor{
+					{Name: "logits", Shape: []int64{2}, Float32: []float32{1, 2}},
+					{Name: "pred_boxes", Shape: []int64{1, 1, 4}, Float32: []float32{0.5, 0.5, 0.2, 0.2}},
+				},
+			},
+			{
+				name: "zero query dimension",
+				outputs: []ort.Tensor{
+					{Name: "logits", Shape: []int64{1, 0, 2}, Float32: []float32{}},
+					{Name: "pred_boxes", Shape: []int64{1, 0, 4}, Float32: []float32{}},
+				},
+			},
+			{
+				name: "short logits buffer",
+				outputs: []ort.Tensor{
+					{Name: "logits", Shape: []int64{1, 2, 3}, Float32: []float32{1, 2, 3}},
+					{Name: "pred_boxes", Shape: []int64{1, 2, 4}, Float32: make([]float32, 8)},
+				},
+			},
+			{
+				name: "short pred_boxes buffer",
+				outputs: []ort.Tensor{
+					{Name: "logits", Shape: []int64{1, 2, 2}, Float32: []float32{1, 2, 3, 4}},
+					{Name: "pred_boxes", Shape: []int64{1, 2, 4}, Float32: []float32{0.5, 0.5, 0.2, 0.2}},
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := m.Decode(tc.outputs, meta)
+				assert.Error(t, err)
+			})
+		}
 	})
 }

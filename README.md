@@ -40,7 +40,10 @@ Pass `-onnx-face-model /path/to/yunet.onnx` to enable face detection with a cust
 
 ## Object detection with RT-DETR or D-FINE
 
-Pass `-onnx-object-model` with a path to any standard RT-DETR or D-FINE ONNX export that accepts `images` (`[1, 3, H, W]` RGB float32 in `[0, 1]`) and optional `orig_target_sizes` (`[1, 2]` int64 `[width, height]`), and outputs `labels`, `boxes`, and `scores`:
+Pass `-onnx-object-model` with a path to an RT-DETR or D-FINE ONNX model. `RTDETRModel` detects both export formats at startup from the model's input and output tensors:
+
+- Official PyTorch `export_onnx.py` exports take `images` (`[1, 3, H, W]` RGB float32 in `[0, 1]`) and optional `orig_target_sizes` (`[1, 2]` int64 `[width, height]`), and output `labels`, `boxes`, and `scores`.
+- Hugging Face and Optimum exports take `pixel_values` (`[1, 3, H, W]` RGB float32 in `[0, 1]`), and output `logits` and `pred_boxes`.
 
 ```bash
 docker run -p 8000:8000 \
