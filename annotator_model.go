@@ -9,27 +9,27 @@ import (
 	"github.com/cshum/imagorvision/ort"
 )
 
-const defaultAnnotatorInputSize = 224
+const (
+	defaultAnnotatorInputSize = 224
+	defaultAnnotatorInputName = "pixel_values"
+)
 
 type imageModelConfig struct {
 	inputSize            int
 	inputSizeConfigured  bool
 	preprocess           PreprocessPreset
-	defaultInputName     string
 	defaultOutputName    string
-	configuredInputName  string
 	configuredOutputName string
 	inputName            string
 	outputName           string
 }
 
-func newImageModelConfig(preset PreprocessPreset, defaultInput, defaultOutput string) imageModelConfig {
+func newImageModelConfig(preset PreprocessPreset, defaultOutput string) imageModelConfig {
 	return imageModelConfig{
 		inputSize:         defaultAnnotatorInputSize,
 		preprocess:        preset,
-		defaultInputName:  defaultInput,
 		defaultOutputName: defaultOutput,
-		inputName:         defaultInput,
+		inputName:         defaultAnnotatorInputName,
 		outputName:        defaultOutput,
 	}
 }
@@ -47,15 +47,6 @@ func (c *imageModelConfig) setInputSize(size int) {
 func (c *imageModelConfig) setPreprocess(preset PreprocessPreset) {
 	if preset >= PreprocessImageNet && preset <= PreprocessRaw {
 		c.preprocess = preset
-	}
-}
-
-func (c *imageModelConfig) setInputName(name string) {
-	c.configuredInputName = name
-	if name != "" {
-		c.inputName = name
-	} else {
-		c.inputName = c.defaultInputName
 	}
 }
 
@@ -79,7 +70,7 @@ func (c *imageModelConfig) effectiveInputName() string {
 	if c.inputName != "" {
 		return c.inputName
 	}
-	return "pixel_values"
+	return defaultAnnotatorInputName
 }
 
 func (c *imageModelConfig) configureImageInput(prefix string, info SessionInfo) (string, int, error) {
@@ -92,14 +83,6 @@ func (c *imageModelConfig) configureImageInput(prefix string, info SessionInfo) 
 			prefix,
 			len(info.InputNames),
 			strings.Join(info.InputNames, ", "),
-		)
-	}
-	if c.configuredInputName != "" && c.configuredInputName != info.InputNames[0] {
-		return "", 0, fmt.Errorf(
-			"%s: configured input %q not found (model input is %q)",
-			prefix,
-			c.configuredInputName,
-			info.InputNames[0],
 		)
 	}
 

@@ -54,7 +54,13 @@ var preprocessSpecs = [...]preprocessSpec{
 	},
 }
 
-var supportedPreprocessPresets = []string{"imagenet", "clip", "siglip", "raw"}
+func preprocessPresetNames() []string {
+	names := make([]string, len(preprocessSpecs))
+	for i, spec := range preprocessSpecs {
+		names[i] = spec.name
+	}
+	return names
+}
 
 // String returns the canonical lowercase name of the preprocessing preset.
 func (p PreprocessPreset) String() string {

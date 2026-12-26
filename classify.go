@@ -45,20 +45,18 @@ const (
 	ActivationNone
 )
 
-var supportedClassifyActivations = []string{"softmax", "sigmoid", "none"}
+var classifyActivationNames = [...]string{
+	ActivationSoftmax: "softmax",
+	ActivationSigmoid: "sigmoid",
+	ActivationNone:    "none",
+}
 
 // String returns the canonical lowercase name of the activation function.
 func (a ClassifyActivation) String() string {
-	switch a {
-	case ActivationSoftmax:
-		return "softmax"
-	case ActivationSigmoid:
-		return "sigmoid"
-	case ActivationNone:
-		return "none"
-	default:
-		return fmt.Sprintf("activation(%d)", int(a))
+	if int(a) >= 0 && int(a) < len(classifyActivationNames) {
+		return classifyActivationNames[a]
 	}
+	return fmt.Sprintf("activation(%d)", int(a))
 }
 
 // ClassifyOption configures a ClassifyModel.
@@ -124,13 +122,6 @@ func WithClassifyScoreThreshold(threshold float64) ClassifyOption {
 	}
 }
 
-// WithClassifyInputName sets the expected ONNX input tensor name.
-func WithClassifyInputName(name string) ClassifyOption {
-	return func(m *ClassifyModel) {
-		m.setInputName(name)
-	}
-}
-
 // WithClassifyOutputName selects a specific ONNX output tensor by name.
 func WithClassifyOutputName(name string) ClassifyOption {
 	return func(m *ClassifyModel) {
@@ -154,7 +145,7 @@ type ClassifyModel struct {
 // activation, top-5 default predictions, and 224x224 fallback input size.
 func NewClassifyModel(opts ...ClassifyOption) *ClassifyModel {
 	m := &ClassifyModel{
-		imageModelConfig: newImageModelConfig(PreprocessImageNet, "pixel_values", "logits"),
+		imageModelConfig: newImageModelConfig(PreprocessImageNet, "logits"),
 		activation:       ActivationSoftmax,
 		topK:             defaultClassifyTopK,
 	}
@@ -207,6 +198,14 @@ func (m *ClassifyModel) parseTopK(args string) (int, error) {
 		)
 	}
 	return k, nil
+}
+
+func (m *ClassifyModel) canonicalArgs(args string) (string, error) {
+	k, err := m.parseTopK(args)
+	if err != nil {
+		return "", err
+	}
+	return strconv.Itoa(k), nil
 }
 
 // Prepare parses the optional top_k argument, validates pixels, and builds a

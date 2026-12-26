@@ -91,10 +91,9 @@ func TestEmbedModelConfigure(t *testing.T) {
 		assert.Contains(t, err.Error(), "does not match")
 	})
 
-	t.Run("rejects invalid static input shapes and missing explicit input name", func(t *testing.T) {
+	t.Run("rejects invalid static input shapes", func(t *testing.T) {
 		cases := []struct {
 			name string
-			opts []EmbedOption
 			info SessionInfo
 			want string
 		}{
@@ -168,21 +167,10 @@ func TestEmbedModelConfigure(t *testing.T) {
 				},
 				want: "4D",
 			},
-			{
-				name: "explicit input name mismatch",
-				opts: []EmbedOption{WithEmbedInputName("images")},
-				info: SessionInfo{
-					InputNames:   []string{"pixel_values"},
-					InputShapes:  [][]int64{{1, 3, 224, 224}},
-					OutputNames:  []string{"image_embeds"},
-					OutputShapes: [][]int64{{1, 512}},
-				},
-				want: "images",
-			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				m := NewEmbedModel(tc.opts...)
+				m := NewEmbedModel()
 				err := m.Configure(tc.info)
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tc.want)
@@ -273,16 +261,13 @@ func TestEmbedModelConfigure(t *testing.T) {
 		assert.Equal(t, []string{"image_embeds"}, m.OutputNames())
 	})
 
-	t.Run("empty input and output name options reset to defaults", func(t *testing.T) {
+	t.Run("empty output name option resets to default", func(t *testing.T) {
 		m := NewEmbedModel(
-			WithEmbedInputName("custom_in"),
-			WithEmbedInputName(""),
 			WithEmbedOutputName("custom_out"),
 			WithEmbedOutputName(""),
 		)
 		assert.Equal(t, "pixel_values", m.inputName)
 		assert.Equal(t, []string{"image_embeds"}, m.OutputNames())
-		assert.Equal(t, "", m.configuredInputName)
 		assert.Equal(t, "", m.configuredOutputName)
 	})
 }
@@ -328,8 +313,8 @@ func TestEmbedModelPrepareAndDecode(t *testing.T) {
 		assert.InDelta(t, 0.6, float64(res.Values[0]), 1e-6)
 		assert.InDelta(t, 0.8, float64(res.Values[1]), 1e-6)
 
-		// Clone isolates slice mutations.
-		cloned := res.Clone().(EmbedResult)
+		// cloneAnnotationValue isolates slice mutations on EmbedResult values.
+		cloned := cloneAnnotationValue(res).(EmbedResult)
 		cloned.Values[0] = 99
 		assert.InDelta(t, 0.6, float64(res.Values[0]), 1e-6)
 
