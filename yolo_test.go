@@ -1,4 +1,4 @@
-package imagoronnx
+package imagorvision
 
 import (
 	"math"
@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/cshum/imagor"
-	"github.com/cshum/imagoronnx/ort"
+	"github.com/cshum/imagorvision/ort"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -714,7 +714,7 @@ func TestYOLODecodeErrorsAndAutoFallback(t *testing.T) {
 		}}, meta)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "WithYOLOType(YOLOX)")
-		assert.Contains(t, err.Error(), "-onnx-object-type yolox")
+		assert.Contains(t, err.Error(), "-vision-object-type yolox")
 	})
 
 	t.Run("error cases", func(t *testing.T) {

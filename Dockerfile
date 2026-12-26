@@ -58,7 +58,7 @@ ENV PKG_CONFIG_PATH=/opt/imagor/lib/pkgconfig
 ENV CGO_CFLAGS="-O3 -I/opt/imagor/include"
 ENV CGO_LDFLAGS="-L/opt/imagor/lib -Wl,-rpath,/opt/imagor/lib"
 
-WORKDIR ${GOPATH}/src/github.com/cshum/imagoronnx
+WORKDIR ${GOPATH}/src/github.com/cshum/imagorvision
 
 COPY go.mod go.sum ./
 
@@ -66,7 +66,7 @@ RUN go mod download
 
 COPY . .
 
-RUN go build -ldflags "-s -w" -o ${GOPATH}/bin/imagoronnx ./cmd/imagoronnx/main.go
+RUN go build -ldflags "-s -w" -o ${GOPATH}/bin/imagorvision ./cmd/imagorvision/main.go
 
 FROM native-base AS runtime
 LABEL maintainer="adrian@cshum.com"
@@ -90,8 +90,8 @@ RUN DEBIAN_FRONTEND=noninteractive \
   rm -rf /etc/fonts/conf.d/10-sub-pixel-rgb.conf /etc/fonts/conf.d/11-lcdfilter-default.conf
 
 COPY --from=builder /opt/imagor/lib/libonnxruntime.so* /opt/imagor/lib/
-COPY --from=builder /go/bin/imagoronnx /opt/imagor/bin/imagoronnx
-RUN ln -s /opt/imagor/bin/imagoronnx /usr/local/bin/imagoronnx
+COPY --from=builder /go/bin/imagorvision /opt/imagor/bin/imagorvision
+RUN ln -s /opt/imagor/bin/imagorvision /usr/local/bin/imagorvision
 
 ENV VIPS_WARNING=0
 ENV MALLOC_ARENA_MAX=2
@@ -106,6 +106,6 @@ ENV PORT=8000
 # use unprivileged user
 USER nobody
 
-ENTRYPOINT ["/usr/local/bin/imagoronnx"]
+ENTRYPOINT ["/usr/local/bin/imagorvision"]
 
 EXPOSE ${PORT}

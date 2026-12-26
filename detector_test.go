@@ -1,4 +1,4 @@
-package imagoronnx
+package imagorvision
 
 import (
 	"context"
@@ -180,7 +180,7 @@ func TestDetectorCacheDebugAndConcurrency(t *testing.T) {
 	require.Equal(t, len(r1), len(r2))
 	assert.Equal(t, origLeft, r2[0].Left)
 
-	entries := logs.FilterMessage("onnx detect").All()
+	entries := logs.FilterMessage("vision detect").All()
 	require.GreaterOrEqual(t, len(entries), 4)
 	fields := entries[0].ContextMap()
 	assert.Contains(t, fields, "width")

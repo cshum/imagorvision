@@ -1,4 +1,4 @@
-package imagoronnx
+package imagorvision
 
 import (
 	_ "embed"
@@ -8,7 +8,7 @@ import (
 	"slices"
 
 	"github.com/cshum/imagor"
-	"github.com/cshum/imagoronnx/ort"
+	"github.com/cshum/imagorvision/ort"
 )
 
 //go:embed models/face_detection_yunet_2023mar.onnx

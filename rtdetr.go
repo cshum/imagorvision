@@ -1,4 +1,4 @@
-package imagoronnx
+package imagorvision
 
 import (
 	"errors"
@@ -7,7 +7,7 @@ import (
 	"slices"
 
 	"github.com/cshum/imagor"
-	"github.com/cshum/imagoronnx/ort"
+	"github.com/cshum/imagorvision/ort"
 )
 
 type rtdetrSchema int

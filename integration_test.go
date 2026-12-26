@@ -1,4 +1,4 @@
-package imagoronnx
+package imagorvision
 
 import (
 	"bytes"

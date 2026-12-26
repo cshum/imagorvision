@@ -1,4 +1,4 @@
-package imagoronnx
+package imagorvision
 
 import (
 	"context"
@@ -15,7 +15,7 @@ import (
 
 func TestConfig(t *testing.T) {
 	t.Run("disabled by default", func(t *testing.T) {
-		srv := config.CreateServer([]string{}, vipsconfig.WithVips, WithONNX)
+		srv := config.CreateServer([]string{}, vipsconfig.WithVips, WithVision)
 		app := srv.App.(*imagor.Imagor)
 		proc := app.Processors[0].(*vipsprocessor.Processor)
 		assert.Empty(t, proc.Detectors)
@@ -23,8 +23,8 @@ func TestConfig(t *testing.T) {
 
 	t.Run("face detector defaults", func(t *testing.T) {
 		srv := config.CreateServer([]string{
-			"-onnx-face-detector",
-		}, vipsconfig.WithVips, WithONNX)
+			"-vision-face-detector",
+		}, vipsconfig.WithVips, WithVision)
 		app := srv.App.(*imagor.Imagor)
 		proc := app.Processors[0].(*vipsprocessor.Processor)
 		require.Len(t, proc.Detectors, 1)
@@ -45,8 +45,8 @@ func TestConfig(t *testing.T) {
 
 	t.Run("face model flag enables face detector automatically", func(t *testing.T) {
 		srv := config.CreateServer([]string{
-			"-onnx-face-model", "/models/custom_yunet.onnx",
-		}, vipsconfig.WithVips, WithONNX)
+			"-vision-face-model", "/models/custom_yunet.onnx",
+		}, vipsconfig.WithVips, WithVision)
 		app := srv.App.(*imagor.Imagor)
 		proc := app.Processors[0].(*vipsprocessor.Processor)
 		require.Len(t, proc.Detectors, 1)
@@ -61,20 +61,20 @@ func TestConfig(t *testing.T) {
 
 	t.Run("face and object flags wired", func(t *testing.T) {
 		srv := config.CreateServer([]string{
-			"-onnx-face-detector",
-			"-onnx-face-model", "/models/custom_yunet.onnx",
-			"-onnx-face-score-threshold", "0.75",
-			"-onnx-face-iou-threshold", "0.25",
-			"-onnx-object-model", "/models/dfine.onnx",
-			"-onnx-object-labels", "/models/labels.txt",
-			"-onnx-object-input-size", "512",
-			"-onnx-object-score-threshold", "0.45",
-			"-onnx-object-iou-threshold", "0.35",
-			"-onnx-object-classes", "person,car",
-			"-onnx-threads", "2",
-			"-onnx-cache-size", "250",
-			"-onnx-cache-ttl", "30m",
-		}, vipsconfig.WithVips, WithONNX)
+			"-vision-face-detector",
+			"-vision-face-model", "/models/custom_yunet.onnx",
+			"-vision-face-score-threshold", "0.75",
+			"-vision-face-iou-threshold", "0.25",
+			"-vision-object-model", "/models/dfine.onnx",
+			"-vision-object-labels", "/models/labels.txt",
+			"-vision-object-input-size", "512",
+			"-vision-object-score-threshold", "0.45",
+			"-vision-object-iou-threshold", "0.35",
+			"-vision-object-classes", "person,car",
+			"-vision-threads", "2",
+			"-vision-cache-size", "250",
+			"-vision-cache-ttl", "30m",
+		}, vipsconfig.WithVips, WithVision)
 		app := srv.App.(*imagor.Imagor)
 		proc := app.Processors[0].(*vipsprocessor.Processor)
 		require.Len(t, proc.Detectors, 2)
@@ -119,8 +119,8 @@ func TestConfig(t *testing.T) {
 
 	t.Run("object model omits explicit input size by default for static shape auto-adoption", func(t *testing.T) {
 		srv := config.CreateServer([]string{
-			"-onnx-object-model", "/models/dfine.onnx",
-		}, vipsconfig.WithVips, WithONNX)
+			"-vision-object-model", "/models/dfine.onnx",
+		}, vipsconfig.WithVips, WithVision)
 		app := srv.App.(*imagor.Imagor)
 		proc := app.Processors[0].(*vipsprocessor.Processor)
 		require.Len(t, proc.Detectors, 1)
@@ -155,9 +155,9 @@ func TestConfig(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.flagVal, func(t *testing.T) {
 				srv := config.CreateServer([]string{
-					"-onnx-object-model", "/models/model.onnx",
-					"-onnx-object-type", tc.flagVal,
-				}, vipsconfig.WithVips, WithONNX)
+					"-vision-object-model", "/models/model.onnx",
+					"-vision-object-type", tc.flagVal,
+				}, vipsconfig.WithVips, WithVision)
 				app := srv.App.(*imagor.Imagor)
 				proc := app.Processors[0].(*vipsprocessor.Processor)
 				require.Len(t, proc.Detectors, 1)
@@ -177,16 +177,16 @@ func TestConfig(t *testing.T) {
 
 	t.Run("unknown object type fails fast at Startup before opening model file", func(t *testing.T) {
 		srv := config.CreateServer([]string{
-			"-onnx-object-model", "/nonexistent/does-not-exist.onnx",
-			"-onnx-object-type", "bogus",
-		}, vipsconfig.WithVips, WithONNX)
+			"-vision-object-model", "/nonexistent/does-not-exist.onnx",
+			"-vision-object-type", "bogus",
+		}, vipsconfig.WithVips, WithVision)
 		app := srv.App.(*imagor.Imagor)
 		proc := app.Processors[0].(*vipsprocessor.Processor)
 		require.Len(t, proc.Detectors, 1)
 
 		err := proc.Detectors[0].Startup(context.Background())
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "-onnx-object-type")
+		assert.Contains(t, err.Error(), "-vision-object-type")
 		assert.Contains(t, err.Error(), "bogus")
 		assert.Contains(t, err.Error(), "yolox")
 		assert.Contains(t, err.Error(), "yolo12")

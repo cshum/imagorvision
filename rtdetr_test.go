@@ -1,4 +1,4 @@
-package imagoronnx
+package imagorvision
 
 import (
 	"math"
@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/cshum/imagoronnx/ort"
+	"github.com/cshum/imagorvision/ort"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

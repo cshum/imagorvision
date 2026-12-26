@@ -36,7 +36,7 @@ func acquireEnv() (*C.OrtApi, *C.OrtEnv, error) {
 		globalAPI = api
 	}
 	if globalEnv == nil {
-		logID := C.CString("imagoronnx")
+		logID := C.CString("imagorvision")
 		defer C.free(unsafe.Pointer(logID))
 
 		var env *C.OrtEnv

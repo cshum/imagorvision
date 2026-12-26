@@ -1,4 +1,4 @@
-package imagoronnx
+package imagorvision
 
 import (
 	"bufio"
@@ -10,7 +10,7 @@ import (
 	"strings"
 
 	"github.com/cshum/imagor"
-	"github.com/cshum/imagoronnx/ort"
+	"github.com/cshum/imagorvision/ort"
 )
 
 // SessionInfo describes the loaded ONNX model's input and output metadata.
@@ -138,7 +138,7 @@ func labelForID(labels []string, id int) string {
 func loadLabelsFile(path string) ([]string, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("imagoronnx: open labels file %q: %w", path, err)
+		return nil, fmt.Errorf("imagorvision: open labels file %q: %w", path, err)
 	}
 	defer f.Close()
 
@@ -151,10 +151,10 @@ func loadLabelsFile(path string) ([]string, error) {
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("imagoronnx: read labels file %q: %w", path, err)
+		return nil, fmt.Errorf("imagorvision: read labels file %q: %w", path, err)
 	}
 	if len(labels) == 0 {
-		return nil, fmt.Errorf("imagoronnx: labels file %q is empty", path)
+		return nil, fmt.Errorf("imagorvision: labels file %q is empty", path)
 	}
 	return labels, nil
 }

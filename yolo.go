@@ -1,4 +1,4 @@
-package imagoronnx
+package imagorvision
 
 import (
 	"errors"
@@ -7,7 +7,7 @@ import (
 	"slices"
 
 	"github.com/cshum/imagor"
-	"github.com/cshum/imagoronnx/ort"
+	"github.com/cshum/imagorvision/ort"
 )
 
 // YOLOType selects the YOLO preprocessing and postprocessing variant.
@@ -251,7 +251,7 @@ func (m *YOLOModel) Decode(outputs []ort.Tensor, meta PreprocessMeta) ([]imagor.
 			return nil, err
 		}
 		if detected == YOLOX {
-			return nil, errors.New("yolo: runtime output shape matched YOLOX, but model was not configured as YOLOX before preprocessing; set WithYOLOType(YOLOX) or -onnx-object-type yolox")
+			return nil, errors.New("yolo: runtime output shape matched YOLOX, but model was not configured as YOLOX before preprocessing; set WithYOLOType(YOLOX) or -vision-object-type yolox")
 		}
 		variant = detected
 	}

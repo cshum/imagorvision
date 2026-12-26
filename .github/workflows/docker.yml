@@ -37,7 +37,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Login to Docker Hub
-        if: github.repository == 'cshum/imagoronnx'
+        if: github.repository == 'cshum/imagorvision'
         uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -49,7 +49,7 @@ jobs:
         with:
           images: |
             name=ghcr.io/${{ github.repository }},enable=true
-            name=shumc/imagoronnx,enable=${{ github.repository == 'cshum/imagoronnx' }}
+            name=shumc/imagorvision,enable=${{ github.repository == 'cshum/imagorvision' }}
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}

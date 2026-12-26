@@ -1,10 +1,10 @@
-package imagoronnx
+package imagorvision
 
 import (
 	"errors"
 
 	"github.com/cshum/imagor"
-	"github.com/cshum/imagoronnx/ort"
+	"github.com/cshum/imagorvision/ort"
 )
 
 // AutoObjectModel implements Model and ModelConfigurator by inspecting the
@@ -67,7 +67,7 @@ func (m *AutoObjectModel) OutputNames() []string {
 // Prepare delegates input tensor preparation to the selected model.
 func (m *AutoObjectModel) Prepare(pixels []byte, width, height, bands int) ([]ort.Tensor, PreprocessMeta, error) {
 	if m.active == nil {
-		return nil, PreprocessMeta{}, errors.New("imagoronnx: auto object model not configured")
+		return nil, PreprocessMeta{}, errors.New("imagorvision: auto object model not configured")
 	}
 	return m.active.Prepare(pixels, width, height, bands)
 }
@@ -75,7 +75,7 @@ func (m *AutoObjectModel) Prepare(pixels []byte, width, height, bands int) ([]or
 // Decode delegates output decoding to the selected model.
 func (m *AutoObjectModel) Decode(outputs []ort.Tensor, meta PreprocessMeta) ([]imagor.DetectorRegion, error) {
 	if m.active == nil {
-		return nil, errors.New("imagoronnx: auto object model not configured")
+		return nil, errors.New("imagorvision: auto object model not configured")
 	}
 	return m.active.Decode(outputs, meta)
 }

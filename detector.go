@@ -1,4 +1,4 @@
-package imagoronnx
+package imagorvision
 
 import (
 	"context"
@@ -9,13 +9,13 @@ import (
 	"time"
 
 	"github.com/cshum/imagor"
-	"github.com/cshum/imagoronnx/ort"
+	"github.com/cshum/imagorvision/ort"
 	"github.com/dgraph-io/ristretto/v2"
 	"go.uber.org/zap"
 )
 
 // ErrNotStarted is returned when Detect is called before Startup or after Shutdown.
-var ErrNotStarted = errors.New("imagoronnx: detector not started")
+var ErrNotStarted = errors.New("imagorvision: detector not started")
 
 // Detector implements imagor.Detector using an ONNX Runtime session and a Model
 // adapter for pre/post-processing.
@@ -94,7 +94,7 @@ func (d *Detector) Startup(_ context.Context) error {
 		return nil
 	}
 	if d.model == nil {
-		return errors.New("imagoronnx: model is nil")
+		return errors.New("imagorvision: model is nil")
 	}
 	if invalid, ok := d.model.(*invalidObjectModel); ok {
 		return invalid.err
@@ -115,7 +115,7 @@ func (d *Detector) Startup(_ context.Context) error {
 	case len(d.modelBytes) > 0:
 		sess, err = ort.NewSessionFromBytes(d.modelBytes, sessOpts)
 	default:
-		return errors.New("imagoronnx: neither model path nor model bytes configured")
+		return errors.New("imagorvision: neither model path nor model bytes configured")
 	}
 	if err != nil {
 		return err
@@ -144,13 +144,13 @@ func (d *Detector) Startup(_ context.Context) error {
 		})
 		if err != nil {
 			_ = sess.Close()
-			return fmt.Errorf("imagoronnx: init cache: %w", err)
+			return fmt.Errorf("imagorvision: init cache: %w", err)
 		}
 	}
 
 	d.session = sess
 	d.cache = cache
-	d.logger.Debug("onnx detector initialized",
+	d.logger.Debug("vision detector initialized",
 		zap.String("model_path", d.modelPath),
 		zap.Int("intra_op_threads", d.intraOpThreads),
 		zap.Int("inter_op_threads", d.interOpThreads),
@@ -190,7 +190,7 @@ func (d *Detector) Detect(ctx context.Context, imagePath string, blob *imagor.Bl
 	if d.debug {
 		start := time.Now()
 		defer func() {
-			d.logger.Debug("onnx detect",
+			d.logger.Debug("vision detect",
 				zap.Int("width", width),
 				zap.Int("height", height),
 				zap.Int("regions", len(regions)),

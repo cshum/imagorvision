@@ -1,4 +1,4 @@
-package imagoronnx
+package imagorvision
 
 // cocoLabels lists the 80 standard COCO object detection class names in
 // 0-indexed order used by YOLO, RT-DETR, and D-FINE models.

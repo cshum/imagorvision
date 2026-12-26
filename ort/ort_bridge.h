@@ -1,5 +1,5 @@
-#ifndef IMAGORONNX_ORT_BRIDGE_H
-#define IMAGORONNX_ORT_BRIDGE_H
+#ifndef IMAGORVISION_ORT_BRIDGE_H
+#define IMAGORVISION_ORT_BRIDGE_H
 
 #include <onnxruntime_c_api.h>
 #include <stddef.h>

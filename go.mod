@@ -1,4 +1,4 @@
-module github.com/cshum/imagoronnx
+module github.com/cshum/imagorvision
 
 go 1.26.0
 
