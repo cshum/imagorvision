@@ -65,15 +65,15 @@ func resizeBilinearRGB(src []byte, srcW, srcH, bands, dstW, dstH int) []byte {
 	return dst
 }
 
-// pixelsToNCHW converts row-major sRGB(A) pixels of size (srcW, srcH) into a
-// zero-padded NCHW float32 buffer of shape [1, 3, dstH, dstW], placed at the
-// top-left corner. If bgr is true, channels are written in B, G, R order;
-// otherwise R, G, B. Each pixel value is multiplied by scale (e.g. 1.0 for
-// [0, 255] or 1/255.0 for [0, 1]).
-func pixelsToNCHW(src []byte, srcW, srcH, bands, dstW, dstH int, bgr bool, scale float32) []float32 {
-	plane := dstW * dstH
-	out := make([]float32, 3*plane)
+type letterboxSpec struct {
+	padVal   byte
+	centered bool
+	bgr      bool
+	scale    float32
+}
 
+func writeNCHW(out []float32, dstW, dstH, padLeft, padTop int, src []byte, srcW, srcH, bands int, bgr bool, scale float32) {
+	plane := dstW * dstH
 	c0, c1, c2 := 0, 1, 2
 	if bgr {
 		c0, c1, c2 = 2, 1, 0
@@ -81,7 +81,7 @@ func pixelsToNCHW(src []byte, srcW, srcH, bands, dstW, dstH int, bgr bool, scale
 
 	for y := range srcH {
 		srcRow := y * srcW * bands
-		dstRow := y * dstW
+		dstRow := (y+padTop)*dstW + padLeft
 		for x := range srcW {
 			si := srcRow + x*bands
 			di := dstRow + x
@@ -90,24 +90,29 @@ func pixelsToNCHW(src []byte, srcW, srcH, bands, dstW, dstH int, bgr bool, scale
 			out[2*plane+di] = float32(src[si+c2]) * scale
 		}
 	}
+}
+
+// pixelsToNCHW converts row-major sRGB(A) pixels of size (srcW, srcH) into a
+// zero-padded NCHW float32 buffer of shape [1, 3, dstH, dstW], placed at the
+// top-left corner. If bgr is true, channels are written in B, G, R order;
+// otherwise R, G, B. Each pixel value is multiplied by scale (e.g. 1.0 for
+// [0, 255] or 1/255.0 for [0, 1]).
+func pixelsToNCHW(src []byte, srcW, srcH, bands, dstW, dstH int, bgr bool, scale float32) []float32 {
+	out := make([]float32, 3*dstW*dstH)
+	writeNCHW(out, dstW, dstH, 0, 0, src, srcW, srcH, bands, bgr, scale)
 	return out
 }
 
 // letterboxToNCHW resizes row-major sRGB(A) pixels preserving aspect ratio to
-// fit within (dstW, dstH), fills the remaining area with padVal, and writes an
-// NCHW float32 tensor of shape [1, 3, dstH, dstW].
-//
-// When centered is true, the resized image is centered in the canvas (used by
-// YOLOv5/v8/v10); when false, it is placed at the top-left corner (used by
-// YOLOX). When bgr is true, channels are written in B, G, R order; otherwise
-// R, G, B. All values (including padding) are multiplied by scale.
-func letterboxToNCHW(src []byte, srcW, srcH, bands, dstW, dstH int, padVal byte, centered, bgr bool, scale float32) ([]float32, PreprocessMeta) {
+// fit within (dstW, dstH), fills the remaining area according to spec, and
+// writes an NCHW float32 tensor of shape [1, 3, dstH, dstW].
+func letterboxToNCHW(src []byte, srcW, srcH, bands, dstW, dstH int, spec letterboxSpec) ([]float32, PreprocessMeta) {
 	r := math.Min(float64(dstW)/float64(srcW), float64(dstH)/float64(srcH))
 	scaledW := max(1, min(dstW, int(math.Round(float64(srcW)*r))))
 	scaledH := max(1, min(dstH, int(math.Round(float64(srcH)*r))))
 
 	padLeft, padTop := 0, 0
-	if centered {
+	if spec.centered {
 		padLeft = (dstW - scaledW) / 2
 		padTop = (dstH - scaledH) / 2
 	}
@@ -119,30 +124,13 @@ func letterboxToNCHW(src []byte, srcW, srcH, bands, dstW, dstH int, padVal byte,
 		resizedBands = 3
 	}
 
-	plane := dstW * dstH
-	out := make([]float32, 3*plane)
-	if fill := float32(padVal) * scale; fill != 0 {
+	out := make([]float32, 3*dstW*dstH)
+	if fill := float32(spec.padVal) * spec.scale; fill != 0 {
 		for i := range out {
 			out[i] = fill
 		}
 	}
-
-	c0, c1, c2 := 0, 1, 2
-	if bgr {
-		c0, c1, c2 = 2, 1, 0
-	}
-
-	for y := range scaledH {
-		srcRow := y * scaledW * resizedBands
-		dstRow := (y+padTop)*dstW + padLeft
-		for x := range scaledW {
-			si := srcRow + x*resizedBands
-			di := dstRow + x
-			out[di] = float32(resized[si+c0]) * scale
-			out[plane+di] = float32(resized[si+c1]) * scale
-			out[2*plane+di] = float32(resized[si+c2]) * scale
-		}
-	}
+	writeNCHW(out, dstW, dstH, padLeft, padTop, resized, scaledW, scaledH, resizedBands, spec.bgr, spec.scale)
 
 	meta := PreprocessMeta{
 		SrcWidth:    srcW,

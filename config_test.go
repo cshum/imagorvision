@@ -2,7 +2,6 @@ package imagoronnx
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -148,6 +147,7 @@ func TestConfig(t *testing.T) {
 			{flagVal: "yolov8", wantYOLO: ptrYOLOType(YOLOv8)},
 			{flagVal: "yolov9", wantYOLO: ptrYOLOType(YOLOv8)},
 			{flagVal: "yolo11", wantYOLO: ptrYOLOType(YOLOv8)},
+			{flagVal: "yolo12", wantYOLO: ptrYOLOType(YOLOv8)},
 			{flagVal: "yolov5", wantYOLO: ptrYOLOType(YOLOv5)},
 			{flagVal: "yolov10", wantYOLO: ptrYOLOType(YOLOv10)},
 		}
@@ -175,22 +175,21 @@ func TestConfig(t *testing.T) {
 		}
 	})
 
-	t.Run("unknown object type fails fast at Startup", func(t *testing.T) {
-		modelPath, err := filepath.Abs("models/face_detection_yunet_2023mar.onnx")
-		require.NoError(t, err)
-
+	t.Run("unknown object type fails fast at Startup before opening model file", func(t *testing.T) {
 		srv := config.CreateServer([]string{
-			"-onnx-object-model", modelPath,
+			"-onnx-object-model", "/nonexistent/does-not-exist.onnx",
 			"-onnx-object-type", "bogus",
 		}, vipsconfig.WithVips, WithONNX)
 		app := srv.App.(*imagor.Imagor)
 		proc := app.Processors[0].(*vipsprocessor.Processor)
 		require.Len(t, proc.Detectors, 1)
 
-		err = proc.Detectors[0].Startup(context.Background())
+		err := proc.Detectors[0].Startup(context.Background())
 		require.Error(t, err)
+		assert.Contains(t, err.Error(), "-onnx-object-type")
 		assert.Contains(t, err.Error(), "bogus")
 		assert.Contains(t, err.Error(), "yolox")
+		assert.Contains(t, err.Error(), "yolo12")
 		assert.Contains(t, err.Error(), "rtdetr")
 	})
 }

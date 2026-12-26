@@ -74,8 +74,8 @@ func NewRTDETRDetector(modelPath string, opts ...Option) *Detector {
 }
 
 // NewYOLODetector creates an object Detector for a YOLO ONNX model
-// (YOLOX, YOLOv8/YOLOv9/YOLO11, YOLOv5, or YOLOv10) with automatic variant
-// detection and default YOLO parameters. Use NewDetector(NewYOLOModel(...),
+// (YOLOX, YOLOv8/YOLOv9/YOLO11/YOLO12, YOLOv5, or YOLOv10) with automatic
+// variant detection and default YOLO parameters. Use NewDetector(NewYOLOModel(...),
 // WithModelPath(modelPath), ...) to customize model options.
 func NewYOLODetector(modelPath string, opts ...Option) *Detector {
 	allOpts := make([]Option, 0, len(opts)+1)
@@ -95,6 +95,9 @@ func (d *Detector) Startup(_ context.Context) error {
 	}
 	if d.model == nil {
 		return errors.New("imagoronnx: model is nil")
+	}
+	if invalid, ok := d.model.(*invalidObjectModel); ok {
+		return invalid.err
 	}
 
 	sessOpts := ort.SessionOptions{

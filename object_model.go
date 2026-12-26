@@ -2,8 +2,6 @@ package imagoronnx
 
 import (
 	"errors"
-	"fmt"
-	"slices"
 
 	"github.com/cshum/imagor"
 	"github.com/cshum/imagoronnx/ort"
@@ -12,7 +10,7 @@ import (
 // AutoObjectModel implements Model and ModelConfigurator by inspecting the
 // ONNX model's output tensors during Startup and delegating to either
 // RTDETRModel (for RT-DETR / D-FINE models) or YOLOModel (for YOLOX,
-// YOLOv8/YOLOv9/YOLO11, YOLOv5, and YOLOv10 models).
+// YOLOv8/YOLOv9/YOLO11/YOLO12, YOLOv5, and YOLOv10 models).
 type AutoObjectModel struct {
 	rtdetr *RTDETRModel
 	yolo   *YOLOModel
@@ -34,27 +32,27 @@ func NewAutoObjectModel(rtdetr *RTDETRModel, yolo *YOLOModel) *AutoObjectModel {
 	}
 }
 
-func isRTDETROutputs(outputNames []string) bool {
-	if slices.Contains(outputNames, "labels") &&
-		slices.Contains(outputNames, "boxes") &&
-		slices.Contains(outputNames, "scores") {
-		return true
-	}
-	return slices.Contains(outputNames, "logits") &&
-		slices.Contains(outputNames, "pred_boxes")
-}
-
 // Configure selects RTDETRModel when the session exposes RT-DETR / D-FINE
 // outputs (labels/boxes/scores or logits/pred_boxes), and YOLOModel otherwise.
 func (m *AutoObjectModel) Configure(info SessionInfo) error {
-	if isRTDETROutputs(info.OutputNames) {
+	m.active = nil
+	if _, ok := detectRTDETRSchema(info.OutputNames); ok {
+		if m.rtdetr == nil {
+			m.rtdetr = NewRTDETRModel()
+		}
+		if err := m.rtdetr.Configure(info); err != nil {
+			return err
+		}
 		m.active = m.rtdetr
-	} else {
-		m.active = m.yolo
+		return nil
 	}
-	if cfg, ok := m.active.(ModelConfigurator); ok {
-		return cfg.Configure(info)
+	if m.yolo == nil {
+		m.yolo = NewYOLOModel()
 	}
+	if err := m.yolo.Configure(info); err != nil {
+		return err
+	}
+	m.active = m.yolo
 	return nil
 }
 
@@ -80,31 +78,4 @@ func (m *AutoObjectModel) Decode(outputs []ort.Tensor, meta PreprocessMeta) ([]i
 		return nil, errors.New("imagoronnx: auto object model not configured")
 	}
 	return m.active.Decode(outputs, meta)
-}
-
-type invalidObjectModel struct {
-	err error
-}
-
-func (m *invalidObjectModel) Configure(SessionInfo) error {
-	return m.err
-}
-
-func (m *invalidObjectModel) OutputNames() []string {
-	return nil
-}
-
-func (m *invalidObjectModel) Prepare([]byte, int, int, int) ([]ort.Tensor, PreprocessMeta, error) {
-	return nil, PreprocessMeta{}, m.err
-}
-
-func (m *invalidObjectModel) Decode([]ort.Tensor, PreprocessMeta) ([]imagor.DetectorRegion, error) {
-	return nil, m.err
-}
-
-func newInvalidObjectTypeError(raw string) error {
-	return fmt.Errorf(
-		"imagoronnx: unsupported --onnx-object-type %q (supported: auto, rtdetr, dfine, yolox, yolov8, yolov9, yolo11, yolov5, yolov10)",
-		raw,
-	)
 }

@@ -2,7 +2,7 @@
 
 `imagoronnx` is an ONNX Runtime detector plugin for [imagor](https://github.com/cshum/imagor). It runs CPU inference through the official ONNX Runtime C API and implements the imagor [`Detector`](https://github.com/cshum/imagor/blob/master/detector.go) interface.
 
-It includes an embedded YuNet face detector and object detection adapters for YOLO (`YOLOX`, `YOLOv8`, `YOLOv9`, `YOLO11`, `YOLOv5`, `YOLOv10`) as well as `RT-DETR` and `D-FINE`. Detected regions drive imagor smart cropping, `draw_detections()`, `redact()`, `redact_oval()`, and `/meta` responses.
+It includes an embedded YuNet face detector and object detection adapters for YOLO (`YOLOX`, `YOLOv8`, `YOLOv9`, `YOLO11`, `YOLO12`, `YOLOv5`, `YOLOv10`) as well as `RT-DETR` and `D-FINE`. Detected regions drive imagor smart cropping, `draw_detections()`, `redact()`, `redact_oval()`, and `/meta` responses.
 
 ## Quick start
 
@@ -48,7 +48,7 @@ Pass `-onnx-object-model` with a path to an ONNX object detection model. By defa
 - **YOLOv10**: centered RGB `[0, 1]` letterboxing and end-to-end NMS-free decoding (`[1, N, 6]`).
 - **RT-DETR / D-FINE**: supports both official PyTorch `export_onnx.py` outputs (`labels`, `boxes`, `scores` with optional `orig_target_sizes` input) and Hugging Face / Optimum outputs (`logits`, `pred_boxes` with `pixel_values` input).
 
-Pass `-onnx-object-type` to force a specific architecture (`auto`, `rtdetr`, `dfine`, `yolox`, `yolov8`, `yolov9`, `yolo11`, `yolov5`, `yolov10`).
+Pass `-onnx-object-type` to force a specific architecture (`auto`, `rtdetr`, `dfine`, `yolox`, `yolov8`, `yolov9`, `yolo11`, `yolo12`, `yolov5`, `yolov10`). Note: YOLOX models exported with dynamic output shapes must set `-onnx-object-type yolox` (or `WithYOLOType(YOLOX)`) so YOLOX top-left BGR `[0, 255]` preprocessing is selected before inference.
 
 ```bash
 docker run -p 8000:8000 \
@@ -74,7 +74,7 @@ Flags specific to `imagoronnx` and their environment variable equivalents are li
 | `-onnx-face-score-threshold` | `ONNX_FACE_SCORE_THRESHOLD` | `0.6` | Minimum face confidence score in `[0, 1]`. |
 | `-onnx-face-iou-threshold` | `ONNX_FACE_IOU_THRESHOLD` | `0.3` | IoU threshold for face non-maximum suppression. |
 | `-onnx-object-model` | `ONNX_OBJECT_MODEL` | `""` | Path to an ONNX object detection model (YOLO, RT-DETR, or D-FINE). |
-| `-onnx-object-type` | `ONNX_OBJECT_TYPE` | `"auto"` | Object detection model type (`auto`, `rtdetr`, `dfine`, `yolox`, `yolov8`, `yolov9`, `yolo11`, `yolov5`, `yolov10`). |
+| `-onnx-object-type` | `ONNX_OBJECT_TYPE` | `"auto"` | Object detection model type (`auto`, `rtdetr`, `dfine`, `yolox`, `yolov8`, `yolov9`, `yolo11`, `yolo12`, `yolov5`, `yolov10`). |
 | `-onnx-object-labels` | `ONNX_OBJECT_LABELS` | `""` | Path to a newline-delimited class labels file (defaults to COCO-80). |
 | `-onnx-object-input-size` | `ONNX_OBJECT_INPUT_SIZE` | `0` | Square input dimension in pixels (`0` auto-detects static model shape or defaults to `640`). |
 | `-onnx-object-score-threshold` | `ONNX_OBJECT_SCORE_THRESHOLD` | `0.5` | Minimum object confidence score in `[0, 1]`. |

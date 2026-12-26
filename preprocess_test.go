@@ -72,7 +72,7 @@ func TestPreprocessHelpers(t *testing.T) {
 			src[i+2] = 0
 			src[i+3] = 200
 		}
-		out, meta := letterboxToNCHW(src, 8, 4, 4, 4, 4, 114, true, false, 1.0/255.0)
+		out, meta := letterboxToNCHW(src, 8, 4, 4, 4, 4, yoloLetterbox)
 		require.Len(t, out, 3*4*4)
 		assert.Equal(t, PreprocessMeta{
 			SrcWidth:    8,
@@ -115,7 +115,7 @@ func TestPreprocessHelpers(t *testing.T) {
 			src[i+1] = 20
 			src[i+2] = 30
 		}
-		out, meta := letterboxToNCHW(src, 2, 4, 3, 4, 4, 114, false, true, 1.0)
+		out, meta := letterboxToNCHW(src, 2, 4, 3, 4, 4, yoloxLetterbox)
 		require.Len(t, out, 3*4*4)
 		assert.Equal(t, PreprocessMeta{
 			SrcWidth:    2,

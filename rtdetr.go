@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"sort"
 
 	"github.com/cshum/imagor"
 	"github.com/cshum/imagoronnx/ort"
@@ -26,32 +25,25 @@ var (
 // RTDETROption configures an RTDETRModel.
 type RTDETROption func(*RTDETRModel)
 
-// WithRTDETRInputSize sets the square input dimension for RT-DETR / D-FINE (default 640).
+// WithRTDETRInputSize sets the square input dimension for RT-DETR / D-FINE.
+// Passing 0 auto-detects static model shapes during Startup or defaults to 640.
 func WithRTDETRInputSize(size int) RTDETROption {
 	return func(m *RTDETRModel) {
-		if size > 0 {
-			m.inputSize = size
-			m.inputSizeConfigured = true
-		}
+		m.setInputSize(size)
 	}
 }
 
 // WithRTDETRScoreThreshold sets the minimum confidence score in [0, 1] (default 0.5).
 func WithRTDETRScoreThreshold(threshold float64) RTDETROption {
 	return func(m *RTDETRModel) {
-		if !math.IsNaN(threshold) && threshold >= 0 && threshold <= 1 {
-			m.scoreThreshold = threshold
-		}
+		m.setScoreThreshold(threshold)
 	}
 }
 
 // WithRTDETRLabels sets a custom class label table indexed by class ID.
 func WithRTDETRLabels(labels []string) RTDETROption {
 	return func(m *RTDETRModel) {
-		if len(labels) > 0 {
-			m.labels = slices.Clone(labels)
-			m.labelsFile = ""
-		}
+		m.setLabels(labels)
 	}
 }
 
@@ -81,24 +73,15 @@ func WithRTDETRIncludeOrigSizes(include bool) RTDETROption {
 
 // RTDETRModel implements Model for RT-DETR and D-FINE ONNX object detectors.
 type RTDETRModel struct {
-	inputSize           int
-	inputSizeConfigured bool
-	scoreThreshold      float64
-	labels              []string
-	labelsFile          string
-	classes             map[string]struct{}
-	includeOrigSizes    *bool
-	schema              rtdetrSchema
-	inputName           string
+	objectConfig
+	includeOrigSizes *bool
+	schema           rtdetrSchema
 }
 
 // NewRTDETRModel constructs an RTDETRModel with COCO-80 labels and 640x640 input.
 func NewRTDETRModel(opts ...RTDETROption) *RTDETRModel {
 	m := &RTDETRModel{
-		inputSize:      640,
-		scoreThreshold: 0.5,
-		labels:         slices.Clone(cocoLabels),
-		inputName:      "images",
+		objectConfig: newObjectConfig(0.5),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -112,39 +95,41 @@ func (m *RTDETRModel) useOrigSizes() bool {
 	return m.schema == rtdetrSchemaPostprocessed && (m.includeOrigSizes == nil || *m.includeOrigSizes)
 }
 
+func detectRTDETRSchema(outputNames []string) (rtdetrSchema, bool) {
+	switch {
+	case slices.Contains(outputNames, "labels") &&
+		slices.Contains(outputNames, "boxes") &&
+		slices.Contains(outputNames, "scores"):
+		return rtdetrSchemaPostprocessed, true
+	case slices.Contains(outputNames, "logits") &&
+		slices.Contains(outputNames, "pred_boxes"):
+		return rtdetrSchemaLogits, true
+	default:
+		return 0, false
+	}
+}
+
 // Configure validates/adopts static input shapes, loads optional label files,
 // detects the ONNX input/output schema, and detects whether the model expects
 // "orig_target_sizes".
 func (m *RTDETRModel) Configure(info SessionInfo) error {
-	if m.labelsFile != "" {
-		loaded, err := loadLabelsFile(m.labelsFile)
-		if err != nil {
-			return err
-		}
-		m.labels = loaded
+	if err := m.loadLabels(); err != nil {
+		return err
 	}
 
 	if len(info.OutputNames) > 0 {
-		switch {
-		case slices.Contains(info.OutputNames, "labels") &&
-			slices.Contains(info.OutputNames, "boxes") &&
-			slices.Contains(info.OutputNames, "scores"):
-			m.schema = rtdetrSchemaPostprocessed
-		case slices.Contains(info.OutputNames, "logits") &&
-			slices.Contains(info.OutputNames, "pred_boxes"):
-			m.schema = rtdetrSchemaLogits
-		default:
+		schema, ok := detectRTDETRSchema(info.OutputNames)
+		if !ok {
 			return fmt.Errorf("rtdetr: unsupported output tensors %v (expected labels/boxes/scores or logits/pred_boxes)", info.OutputNames)
 		}
+		m.schema = schema
 	}
 
 	m.inputName = detectRTDETRInputName(m.schema, info.InputNames)
 
-	inputSize, err := configureSquareInputSize("rtdetr", info, m.inputName, m.inputSizeConfigured, m.inputSize)
-	if err != nil {
+	if err := m.configureInputSize("rtdetr", info); err != nil {
 		return err
 	}
-	m.inputSize = inputSize
 
 	if m.schema == rtdetrSchemaPostprocessed && m.includeOrigSizes == nil {
 		hasOrig := slices.Contains(info.InputNames, "orig_target_sizes")
@@ -193,10 +178,7 @@ func (m *RTDETRModel) Prepare(pixels []byte, width, height, bands int) ([]ort.Te
 		return nil, PreprocessMeta{}, err
 	}
 
-	size := m.inputSize
-	if size <= 0 {
-		size = 640
-	}
+	size := m.effectiveInputSize()
 
 	src := pixels
 	srcBands := bands
@@ -211,10 +193,7 @@ func (m *RTDETRModel) Prepare(pixels []byte, width, height, bands int) ([]ort.Te
 		boxNormW, boxNormH = width, height
 	}
 
-	inputName := m.inputName
-	if inputName == "" {
-		inputName = "images"
-	}
+	inputName := m.effectiveInputName()
 
 	data := pixelsToNCHW(src, size, size, srcBands, size, size, false, 1.0/255.0)
 	meta := PreprocessMeta{
@@ -320,8 +299,8 @@ func (m *RTDETRModel) decodePostprocessed(outputs []ort.Tensor, meta PreprocessM
 			labelID = int(math.Round(rawLabel))
 		}
 
-		name := labelForID(m.labels, labelID)
-		if !classAllowed(m.classes, name) {
+		name, ok := m.matchClass(labelID)
+		if !ok {
 			continue
 		}
 
@@ -336,9 +315,7 @@ func (m *RTDETRModel) decodePostprocessed(outputs []ort.Tensor, meta PreprocessM
 		}
 	}
 
-	sort.SliceStable(regions, func(i, j int) bool {
-		return regions[i].Score > regions[j].Score
-	})
+	sortRegionsByScore(regions)
 	return regions, nil
 }
 
@@ -352,19 +329,9 @@ func (m *RTDETRModel) decodeLogits(outputs []ort.Tensor) ([]imagor.DetectorRegio
 		return nil, errors.New("rtdetr: logits and pred_boxes tensors must be float32")
 	}
 
-	var numQueries, numClasses int
-	switch len(logitsT.Shape) {
-	case 3:
-		if logitsT.Shape[0] <= 0 {
-			return nil, fmt.Errorf("rtdetr: invalid logits shape %v", logitsT.Shape)
-		}
-		numQueries = int(logitsT.Shape[1])
-		numClasses = int(logitsT.Shape[2])
-	case 2:
-		numQueries = int(logitsT.Shape[0])
-		numClasses = int(logitsT.Shape[1])
-	default:
-		return nil, fmt.Errorf("rtdetr: unsupported logits shape %v", logitsT.Shape)
+	numQueries, numClasses, err := extract2DShape("rtdetr", logitsT.Shape)
+	if err != nil {
+		return nil, err
 	}
 	if numQueries <= 0 || numClasses <= 0 {
 		return nil, fmt.Errorf("rtdetr: invalid logits dimensions %v", logitsT.Shape)
@@ -403,8 +370,8 @@ func (m *RTDETRModel) decodeLogits(outputs []ort.Tensor) ([]imagor.DetectorRegio
 				continue
 			}
 
-			name := labelForID(m.labels, c)
-			if !classAllowed(m.classes, name) {
+			name, ok := m.matchClass(c)
+			if !ok {
 				continue
 			}
 
@@ -414,9 +381,7 @@ func (m *RTDETRModel) decodeLogits(outputs []ort.Tensor) ([]imagor.DetectorRegio
 		}
 	}
 
-	sort.SliceStable(regions, func(i, j int) bool {
-		return regions[i].Score > regions[j].Score
-	})
+	sortRegionsByScore(regions)
 	return regions, nil
 }
 

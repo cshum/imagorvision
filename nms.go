@@ -3,7 +3,6 @@ package imagoronnx
 import (
 	"math"
 	"slices"
-	"sort"
 
 	"github.com/cshum/imagor"
 )
@@ -38,9 +37,7 @@ func nms(regions []imagor.DetectorRegion, iouThreshold float64) []imagor.Detecto
 	}
 
 	sorted := slices.Clone(regions)
-	sort.SliceStable(sorted, func(i, j int) bool {
-		return sorted[i].Score > sorted[j].Score
-	})
+	sortRegionsByScore(sorted)
 
 	if iouThreshold <= 0 {
 		return sorted

@@ -6,10 +6,36 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/cshum/imagor"
 	"github.com/cshum/imagoronnx/ort"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// testLetterboxMeta returns PreprocessMeta for a 1000x500 image centered inside
+// a 640x640 canvas (scaled 640x320, padLeft=0, padTop=160, scale=0.64).
+func testLetterboxMeta() PreprocessMeta {
+	return PreprocessMeta{
+		SrcWidth:    1000,
+		SrcHeight:   500,
+		InputWidth:  640,
+		InputHeight: 640,
+		ScaleX:      0.64,
+		ScaleY:      0.64,
+		PadLeft:     0,
+		PadTop:      160,
+	}
+}
+
+func assertRegionBox(t *testing.T, r imagor.DetectorRegion, name string, score, left, top, right, bottom float64) {
+	t.Helper()
+	assert.Equal(t, name, r.Name)
+	assert.InDelta(t, score, r.Score, 1e-4)
+	assert.InDelta(t, left, r.Left, 1e-5)
+	assert.InDelta(t, top, r.Top, 1e-5)
+	assert.InDelta(t, right, r.Right, 1e-5)
+	assert.InDelta(t, bottom, r.Bottom, 1e-5)
+}
 
 func TestYOLOTypeString(t *testing.T) {
 	assert.Equal(t, "auto", YOLOAuto.String())
@@ -90,10 +116,44 @@ func TestYOLOConfigure(t *testing.T) {
 				wantSize:    640,
 			},
 			{
+				name:        "YOLOv8 single-class transposed proposal-first",
+				inputShape:  []int64{1, 3, 640, 640},
+				outputName:  "output0",
+				outputShape: []int64{1, 8400, 5},
+				labels:      []string{"face"},
+				wantType:    YOLOv8,
+				wantSize:    640,
+			},
+			{
+				name:        "YOLOv8 single-class transposed dynamic N",
+				inputShape:  []int64{1, 3, 640, 640},
+				outputName:  "output0",
+				outputShape: []int64{1, -1, 5},
+				wantType:    YOLOv8,
+				wantSize:    640,
+			},
+			{
 				name:        "YOLOv8 transposed proposal-first",
 				inputShape:  []int64{1, 3, 640, 640},
 				outputName:  "output0",
 				outputShape: []int64{1, 8400, 84},
+				wantType:    YOLOv8,
+				wantSize:    640,
+			},
+			{
+				name:        "YOLOv8 square shape [1, 84, 84]",
+				inputShape:  []int64{1, 3, 640, 640},
+				outputName:  "output0",
+				outputShape: []int64{1, 84, 84},
+				wantType:    YOLOv8,
+				wantSize:    640,
+			},
+			{
+				name:        "YOLOv8 2-class square shape [1, 6, 6] respects labels",
+				inputShape:  []int64{1, 3, 640, 640},
+				outputName:  "output0",
+				outputShape: []int64{1, 6, 6},
+				labels:      []string{"cat", "dog"},
 				wantType:    YOLOv8,
 				wantSize:    640,
 			},
@@ -126,6 +186,30 @@ func TestYOLOConfigure(t *testing.T) {
 				inputShape:  []int64{1, 3, 640, 640},
 				outputName:  "output0",
 				outputShape: []int64{1, -1, 6},
+				wantType:    YOLOv10,
+				wantSize:    640,
+			},
+			{
+				name:        "YOLOv10 small N [1, 3, 6]",
+				inputShape:  []int64{1, 3, 640, 640},
+				outputName:  "output0",
+				outputShape: []int64{1, 3, 6},
+				wantType:    YOLOv10,
+				wantSize:    640,
+			},
+			{
+				name:        "YOLOv10 empty [1, 0, 6]",
+				inputShape:  []int64{1, 3, 640, 640},
+				outputName:  "output0",
+				outputShape: []int64{1, 0, 6},
+				wantType:    YOLOv10,
+				wantSize:    640,
+			},
+			{
+				name:        "YOLOv10 square [1, 6, 6] with COCO labels",
+				inputShape:  []int64{1, 3, 640, 640},
+				outputName:  "output0",
+				outputShape: []int64{1, 6, 6},
 				wantType:    YOLOv10,
 				wantSize:    640,
 			},
@@ -181,27 +265,35 @@ func TestYOLOConfigure(t *testing.T) {
 		assert.Equal(t, []string{"out"}, m.OutputNames())
 
 		mMismatch := NewYOLOModel(WithYOLOInputSize(640))
-		assert.Error(t, mMismatch.Configure(SessionInfo{
+		assert.ErrorContains(t, mMismatch.Configure(SessionInfo{
 			InputNames:  []string{"images"},
 			InputShapes: [][]int64{{1, 3, 416, 416}},
-		}))
+		}), "does not match model static input size")
 
 		mNonSquare := NewYOLOModel()
-		assert.Error(t, mNonSquare.Configure(SessionInfo{
+		assert.ErrorContains(t, mNonSquare.Configure(SessionInfo{
 			InputNames:  []string{"images"},
 			InputShapes: [][]int64{{1, 3, 480, 640}},
-		}))
+		}), "non-square")
 
 		mBadShape := NewYOLOModel()
-		assert.Error(t, mBadShape.Configure(SessionInfo{
+		assert.ErrorContains(t, mBadShape.Configure(SessionInfo{
 			InputNames:   []string{"images"},
 			InputShapes:  [][]int64{{1, 3, 640, 640}},
 			OutputNames:  []string{"out"},
 			OutputShapes: [][]int64{{1, 3, 20, 20}},
-		}))
+		}), "unsupported output tensor shape")
+
+		mBadBatch := NewYOLOModel()
+		assert.ErrorContains(t, mBadBatch.Configure(SessionInfo{
+			InputNames:   []string{"images"},
+			InputShapes:  [][]int64{{1, 3, 640, 640}},
+			OutputNames:  []string{"out"},
+			OutputShapes: [][]int64{{2, 84, 8400}},
+		}), "unsupported batch size")
 
 		mMissingLabels := NewYOLOModel(WithYOLOLabelsFile(filepath.Join(dir, "missing.txt")))
-		assert.Error(t, mMissingLabels.Configure(SessionInfo{}))
+		assert.ErrorContains(t, mMissingLabels.Configure(SessionInfo{}), "open labels file")
 	})
 
 	t.Run("options ignore invalid values and allow resetting input size", func(t *testing.T) {
@@ -274,7 +366,7 @@ func TestYOLOPrepare(t *testing.T) {
 	t.Run("rejects invalid pixels", func(t *testing.T) {
 		m := NewYOLOModel()
 		_, _, err := m.Prepare(nil, 10, 10, 3)
-		assert.Error(t, err)
+		assert.ErrorContains(t, err, "pixel buffer too short")
 	})
 }
 
@@ -311,8 +403,8 @@ func TestYOLODecodeYOLOX(t *testing.T) {
 	data[off+5] = 0.8 // class 0 ("person") -> score 0.72
 	data[off+6] = 0.1
 
-	// Place overlapping lower-score detection at stride 16, row 1, col 2 -> actually stride 32, row 0, col 1 (idx 81)
-	// with same box to verify NMS suppression.
+	// Place overlapping lower-score detection at stride 32, row 0, col 1 (idx 81)
+	// with the same box to verify NMS suppression.
 	off2 := 81 * attrs
 	data[off2+0] = 0.25 // (1+0.25)*32 = 40
 	data[off2+1] = 0.75 // (0+0.75)*32 = 24
@@ -347,13 +439,7 @@ func TestYOLODecodeYOLOX(t *testing.T) {
 
 	assert.Equal(t, "car", regions[0].Name)
 	assert.InDelta(t, 0.855, regions[0].Score, 1e-4)
-
-	assert.Equal(t, "person", regions[1].Name)
-	assert.InDelta(t, 0.72, regions[1].Score, 1e-4)
-	assert.InDelta(t, 0.375, regions[1].Left, 1e-5)
-	assert.InDelta(t, 0.5, regions[1].Top, 1e-5)
-	assert.InDelta(t, 0.875, regions[1].Right, 1e-5)
-	assert.InDelta(t, 1.0, regions[1].Bottom, 1e-5)
+	assertRegionBox(t, regions[1], "person", 0.72, 0.375, 0.5, 0.875, 1.0)
 
 	t.Run("4-stride YOLOX and class allowlist", func(t *testing.T) {
 		// 64x64 with 4 strides {8,16,32,64} -> 64 + 16 + 4 + 1 = 85 cells.
@@ -383,28 +469,35 @@ func TestYOLODecodeYOLOX(t *testing.T) {
 		assert.Equal(t, "bicycle", res[0].Name)
 	})
 
-	t.Run("grid mismatch returns error", func(t *testing.T) {
+	t.Run("grid mismatch and 0-proposal guard when inputW%64 != 0", func(t *testing.T) {
 		_, err := m.Decode([]ort.Tensor{{
 			Name:    "output0",
 			Shape:   []int64{1, 10, attrs},
 			Float32: make([]float32, 10*attrs),
 		}}, meta)
-		assert.Error(t, err)
+		assert.ErrorContains(t, err, "does not match FPN grid")
+
+		// 416 % 64 != 0 -> g4 == 0; n == 0 must NOT falsely match g4 == 0.
+		m416 := NewYOLOModel(WithYOLOType(YOLOX), WithYOLOInputSize(416))
+		meta416 := PreprocessMeta{
+			SrcWidth:    416,
+			SrcHeight:   416,
+			InputWidth:  416,
+			InputHeight: 416,
+			ScaleX:      1,
+			ScaleY:      1,
+		}
+		_, err = m416.Decode([]ort.Tensor{{
+			Name:    "output0",
+			Shape:   []int64{1, 0, attrs},
+			Float32: []float32{},
+		}}, meta416)
+		assert.ErrorContains(t, err, "does not match FPN grid")
 	})
 }
 
 func TestYOLODecodeYOLOv8(t *testing.T) {
-	// Source 1000x500 letterboxed into 640x640 -> scaled 640x320, padLeft=0, padTop=160, scaleX=0.64, scaleY=0.64.
-	meta := PreprocessMeta{
-		SrcWidth:    1000,
-		SrcHeight:   500,
-		InputWidth:  640,
-		InputHeight: 640,
-		ScaleX:      0.64,
-		ScaleY:      0.64,
-		PadLeft:     0,
-		PadTop:      160,
-	}
+	meta := testLetterboxMeta()
 
 	t.Run("channel-first [1, 4+C, N] with centered letterbox undo and NMS", func(t *testing.T) {
 		// 3 classes -> attrs=7, 4 proposals.
@@ -445,25 +538,17 @@ func TestYOLODecodeYOLOv8(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, regions, 2)
 
-		assert.Equal(t, "person", regions[0].Name)
-		assert.InDelta(t, 0.9, regions[0].Score, 1e-4)
-		assert.InDelta(t, 0.1, regions[0].Left, 1e-5)
-		assert.InDelta(t, 0.1, regions[0].Top, 1e-5)
-		assert.InDelta(t, 0.5, regions[0].Right, 1e-5)
-		assert.InDelta(t, 0.9, regions[0].Bottom, 1e-5)
-
+		assertRegionBox(t, regions[0], "person", 0.9, 0.1, 0.1, 0.5, 0.9)
 		assert.Equal(t, "car", regions[1].Name)
 		assert.InDelta(t, 0.8, regions[1].Score, 1e-4)
 	})
 
-	t.Run("transposed proposal-first [1, N, 4+C]", func(t *testing.T) {
-		// 10 proposals x 7 attrs (3 classes)
+	t.Run("transposed proposal-first [1, N, 4+C] including 1-class [1, 8400, 5]", func(t *testing.T) {
 		const (
 			n     = 10
 			attrs = 7
 		)
 		data := make([]float32, n*attrs)
-		// Prop 2: cx=192, cy=320, bw=256, bh=256, class 1 ("bicycle") = 0.85
 		off := 2 * attrs
 		data[off+0] = 192
 		data[off+1] = 320
@@ -482,26 +567,38 @@ func TestYOLODecodeYOLOv8(t *testing.T) {
 		}}, meta)
 		require.NoError(t, err)
 		require.Len(t, regions, 1)
-		assert.Equal(t, "bicycle", regions[0].Name)
-		assert.InDelta(t, 0.85, regions[0].Score, 1e-4)
-		assert.InDelta(t, 0.1, regions[0].Left, 1e-5)
-		assert.InDelta(t, 0.1, regions[0].Top, 1e-5)
-		assert.InDelta(t, 0.5, regions[0].Right, 1e-5)
-		assert.InDelta(t, 0.9, regions[0].Bottom, 1e-5)
+		assertRegionBox(t, regions[0], "bicycle", 0.85, 0.1, 0.1, 0.5, 0.9)
+
+		// Auto-detected 1-class transposed [1, 8400, 5]
+		data1 := make([]float32, 8400*5)
+		copy(data1[5*5:], []float32{192, 320, 256, 256, 0.91})
+		mAuto := NewYOLOModel(WithYOLOLabels([]string{"face"}))
+		regions, err = mAuto.Decode([]ort.Tensor{{
+			Name:    "output0",
+			Shape:   []int64{1, 8400, 5},
+			Float32: data1,
+		}}, meta)
+		require.NoError(t, err)
+		require.Len(t, regions, 1)
+		assertRegionBox(t, regions[0], "face", 0.91, 0.1, 0.1, 0.5, 0.9)
+	})
+
+	t.Run("empty 0-proposal outputs return nil cleanly", func(t *testing.T) {
+		m := NewYOLOModel(WithYOLOType(YOLOv8))
+		for _, shape := range [][]int64{{1, 84, 0}, {1, 0, 84}, {1, 0, 5}} {
+			regions, err := m.Decode([]ort.Tensor{{
+				Name:    "output0",
+				Shape:   shape,
+				Float32: []float32{},
+			}}, meta)
+			require.NoError(t, err)
+			assert.Nil(t, regions)
+		}
 	})
 }
 
 func TestYOLODecodeYOLOv5(t *testing.T) {
-	meta := PreprocessMeta{
-		SrcWidth:    1000,
-		SrcHeight:   500,
-		InputWidth:  640,
-		InputHeight: 640,
-		ScaleX:      0.64,
-		ScaleY:      0.64,
-		PadLeft:     0,
-		PadTop:      160,
-	}
+	meta := testLetterboxMeta()
 
 	const attrs = 8 // 4 box + 1 obj + 3 classes
 	data := []float32{
@@ -526,25 +623,21 @@ func TestYOLODecodeYOLOv5(t *testing.T) {
 	}}, meta)
 	require.NoError(t, err)
 	require.Len(t, regions, 1)
-	assert.Equal(t, "person", regions[0].Name)
-	assert.InDelta(t, 0.72, regions[0].Score, 1e-4)
-	assert.InDelta(t, 0.1, regions[0].Left, 1e-5)
-	assert.InDelta(t, 0.1, regions[0].Top, 1e-5)
-	assert.InDelta(t, 0.5, regions[0].Right, 1e-5)
-	assert.InDelta(t, 0.9, regions[0].Bottom, 1e-5)
+	assertRegionBox(t, regions[0], "person", 0.72, 0.1, 0.1, 0.5, 0.9)
+
+	t.Run("empty [1, 0, 85] returns nil cleanly", func(t *testing.T) {
+		regions, err := m.Decode([]ort.Tensor{{
+			Name:    "output0",
+			Shape:   []int64{1, 0, 85},
+			Float32: []float32{},
+		}}, meta)
+		require.NoError(t, err)
+		assert.Nil(t, regions)
+	})
 }
 
 func TestYOLODecodeYOLOv10(t *testing.T) {
-	meta := PreprocessMeta{
-		SrcWidth:    1000,
-		SrcHeight:   500,
-		InputWidth:  640,
-		InputHeight: 640,
-		ScaleX:      0.64,
-		ScaleY:      0.64,
-		PadLeft:     0,
-		PadTop:      160,
-	}
+	meta := testLetterboxMeta()
 
 	// Overlapping same-class detections must NOT be suppressed by NMS in YOLOv10,
 	// and must be returned sorted descending by score.
@@ -552,7 +645,9 @@ func TestYOLODecodeYOLOv10(t *testing.T) {
 		64, 192, 320, 448, 0.75, 0,
 		66, 192, 320, 448, 0.92, 0,
 		100, 200, 200, 300, 0.10, 2, // below threshold
-		100, 200, 200, 300, 0.99, float32(math.NaN()), // invalid class
+		100, 200, 200, 300, 0.99, float32(math.NaN()), // invalid NaN class
+		100, 200, 200, 300, 0.98, -1, // negative class ID skipped
+		100, 200, 200, 300, 0.97, 1e20, // overflow class ID skipped
 		320, 192, 576, 448, 0.80, 9, // out-of-range label -> class_9
 	}
 
@@ -563,7 +658,7 @@ func TestYOLODecodeYOLOv10(t *testing.T) {
 	)
 	regions, err := m.Decode([]ort.Tensor{{
 		Name:    "output0",
-		Shape:   []int64{1, 5, 6},
+		Shape:   []int64{1, 7, 6},
 		Float32: data,
 	}}, meta)
 	require.NoError(t, err)
@@ -573,12 +668,19 @@ func TestYOLODecodeYOLOv10(t *testing.T) {
 	assert.InDelta(t, 0.92, regions[0].Score, 1e-4)
 	assert.Equal(t, "class_9", regions[1].Name)
 	assert.InDelta(t, 0.80, regions[1].Score, 1e-4)
-	assert.Equal(t, "person", regions[2].Name)
-	assert.InDelta(t, 0.75, regions[2].Score, 1e-4)
-	assert.InDelta(t, 0.1, regions[2].Left, 1e-5)
-	assert.InDelta(t, 0.1, regions[2].Top, 1e-5)
-	assert.InDelta(t, 0.5, regions[2].Right, 1e-5)
-	assert.InDelta(t, 0.9, regions[2].Bottom, 1e-5)
+	assertRegionBox(t, regions[2], "person", 0.75, 0.1, 0.1, 0.5, 0.9)
+
+	t.Run("empty [1, 0, 6] returns nil cleanly for explicit and auto", func(t *testing.T) {
+		for _, model := range []*YOLOModel{m, NewYOLOModel()} {
+			regions, err := model.Decode([]ort.Tensor{{
+				Name:    "output0",
+				Shape:   []int64{1, 0, 6},
+				Float32: []float32{},
+			}}, meta)
+			require.NoError(t, err)
+			assert.Nil(t, regions)
+		}
+	})
 }
 
 func TestYOLODecodeErrorsAndAutoFallback(t *testing.T) {
@@ -591,103 +693,62 @@ func TestYOLODecodeErrorsAndAutoFallback(t *testing.T) {
 		ScaleY:      1,
 	}
 
-	t.Run("auto resolves from runtime tensor shape without prior Configure", func(t *testing.T) {
+	t.Run("auto resolves small-N YOLOv10 from runtime tensor shape without prior Configure", func(t *testing.T) {
 		m := NewYOLOModel()
 		regions, err := m.Decode([]ort.Tensor{{
 			Name:    "output0",
-			Shape:   []int64{1, 10, 6},
-			Float32: append([]float32{64, 64, 320, 320, 0.88, 0}, make([]float32, 9*6)...),
+			Shape:   []int64{1, 3, 6},
+			Float32: append([]float32{64, 64, 320, 320, 0.88, 0}, make([]float32, 2*6)...),
 		}}, meta)
 		require.NoError(t, err)
 		require.Len(t, regions, 1)
 		assert.Equal(t, "person", regions[0].Name)
 	})
 
+	t.Run("auto rejects runtime YOLOX detection when preprocessing was not configured for YOLOX", func(t *testing.T) {
+		m := NewYOLOModel()
+		_, err := m.Decode([]ort.Tensor{{
+			Name:    "output0",
+			Shape:   []int64{1, 8400, 85},
+			Float32: make([]float32, 8400*85),
+		}}, meta)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "WithYOLOType(YOLOX)")
+		assert.Contains(t, err.Error(), "-onnx-object-type yolox")
+	})
+
 	t.Run("error cases", func(t *testing.T) {
 		m := NewYOLOModel(WithYOLOType(YOLOv8))
 		_, err := m.Decode(nil, PreprocessMeta{})
-		assert.Error(t, err)
+		assert.ErrorContains(t, err, "invalid preprocess metadata")
 
 		_, err = m.Decode([]ort.Tensor{
 			{Name: "a", Shape: []int64{1, 5, 1}, Float32: make([]float32, 5)},
 			{Name: "b", Shape: []int64{1, 5, 1}, Float32: make([]float32, 5)},
 		}, meta)
-		assert.Error(t, err)
+		assert.ErrorContains(t, err, "missing output tensor")
 
 		_, err = m.Decode([]ort.Tensor{{Name: "output0", Shape: []int64{1, 5, 1}, Int64: make([]int64, 5)}}, meta)
-		assert.Error(t, err)
+		assert.ErrorContains(t, err, "must be float32")
+
+		_, err = m.Decode([]ort.Tensor{{Name: "output0", Shape: []int64{2, 84, 1}, Float32: make([]float32, 168)}}, meta)
+		assert.ErrorContains(t, err, "unsupported batch size")
+
+		_, err = m.Decode([]ort.Tensor{{Name: "output0", Shape: []int64{0, 84, 1}, Float32: []float32{}}}, meta)
+		assert.ErrorContains(t, err, "unsupported batch size")
 
 		_, err = m.Decode([]ort.Tensor{{Name: "output0", Shape: []int64{1, 5, 4}, Float32: make([]float32, 3)}}, meta)
-		assert.Error(t, err)
+		assert.ErrorContains(t, err, "smaller than")
 
 		_, err = m.Decode([]ort.Tensor{{Name: "output0", Shape: []int64{1, 2, 2}, Float32: make([]float32, 4)}}, meta)
-		assert.Error(t, err)
+		assert.ErrorContains(t, err, "at least 5 attributes")
 
 		m5 := NewYOLOModel(WithYOLOType(YOLOv5))
 		_, err = m5.Decode([]ort.Tensor{{Name: "output0", Shape: []int64{1, 2, 5}, Float32: make([]float32, 10)}}, meta)
-		assert.Error(t, err)
+		assert.ErrorContains(t, err, "at least 6 attributes")
 
 		m10 := NewYOLOModel(WithYOLOType(YOLOv10))
 		_, err = m10.Decode([]ort.Tensor{{Name: "output0", Shape: []int64{1, 2, 5}, Float32: make([]float32, 10)}}, meta)
-		assert.Error(t, err)
-	})
-}
-
-func TestAutoObjectModelAndConstructor(t *testing.T) {
-	t.Run("unconfigured AutoObjectModel returns errors", func(t *testing.T) {
-		m := NewAutoObjectModel(nil, nil)
-		assert.Nil(t, m.OutputNames())
-		_, _, err := m.Prepare(make([]byte, 4*4*3), 4, 4, 3)
-		assert.Error(t, err)
-		_, err = m.Decode(nil, PreprocessMeta{SrcWidth: 4, SrcHeight: 4})
-		assert.Error(t, err)
-	})
-
-	t.Run("delegates RT-DETR postprocessed and logits schemas to RTDETRModel", func(t *testing.T) {
-		mPost := NewAutoObjectModel(nil, nil)
-		require.NoError(t, mPost.Configure(SessionInfo{
-			InputNames:  []string{"images", "orig_target_sizes"},
-			InputShapes: [][]int64{{1, 3, 640, 640}, {1, 2}},
-			OutputNames: []string{"labels", "boxes", "scores"},
-		}))
-		assert.IsType(t, &RTDETRModel{}, mPost.active)
-		assert.Equal(t, []string{"labels", "boxes", "scores"}, mPost.OutputNames())
-
-		mLogits := NewAutoObjectModel(nil, nil)
-		require.NoError(t, mLogits.Configure(SessionInfo{
-			InputNames:  []string{"pixel_values"},
-			InputShapes: [][]int64{{1, 3, 640, 640}},
-			OutputNames: []string{"logits", "pred_boxes"},
-		}))
-		assert.IsType(t, &RTDETRModel{}, mLogits.active)
-		assert.Equal(t, []string{"logits", "pred_boxes"}, mLogits.OutputNames())
-	})
-
-	t.Run("delegates YOLO outputs to YOLOModel", func(t *testing.T) {
-		m := NewAutoObjectModel(nil, nil)
-		require.NoError(t, m.Configure(SessionInfo{
-			InputNames:   []string{"images"},
-			InputShapes:  [][]int64{{1, 3, 416, 416}},
-			OutputNames:  []string{"output"},
-			OutputShapes: [][]int64{{1, 3549, 85}},
-		}))
-		y, ok := m.active.(*YOLOModel)
-		require.True(t, ok)
-		assert.Equal(t, YOLOX, y.resolvedType)
-		assert.Equal(t, 416, y.inputSize)
-		assert.Equal(t, []string{"output"}, m.OutputNames())
-
-		tensors, meta, err := m.Prepare(make([]byte, 4*4*3), 4, 4, 3)
-		require.NoError(t, err)
-		require.Len(t, tensors, 1)
-		assert.Equal(t, []int64{1, 3, 416, 416}, tensors[0].Shape)
-		assert.Equal(t, 416, meta.InputWidth)
-	})
-
-	t.Run("NewYOLODetector wires YOLOModel and model path", func(t *testing.T) {
-		d := NewYOLODetector("/models/yolo11n.onnx", WithThreads(2))
-		assert.Equal(t, "/models/yolo11n.onnx", d.modelPath)
-		assert.Equal(t, 2, d.intraOpThreads)
-		assert.IsType(t, &YOLOModel{}, d.model)
+		assert.ErrorContains(t, err, "requires 6 attributes")
 	})
 }

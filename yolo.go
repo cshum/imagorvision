@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"sort"
 
 	"github.com/cshum/imagor"
 	"github.com/cshum/imagoronnx/ort"
@@ -26,6 +25,13 @@ const (
 	YOLOv5
 	// YOLOv10 handles YOLOv10 end-to-end NMS-free outputs ([1, N, 6]).
 	YOLOv10
+)
+
+var (
+	yoloxStrides3  = []int{8, 16, 32}
+	yoloxStrides4  = []int{8, 16, 32, 64}
+	yoloxLetterbox = letterboxSpec{padVal: 114, centered: false, bgr: true, scale: 1.0}
+	yoloLetterbox  = letterboxSpec{padVal: 114, centered: true, bgr: false, scale: 1.0 / 255.0}
 )
 
 // String returns the canonical lowercase name of the YOLO variant.
@@ -62,22 +68,14 @@ func WithYOLOType(t YOLOType) YOLOOption {
 // Passing 0 auto-detects static model shapes during Startup or defaults to 640.
 func WithYOLOInputSize(size int) YOLOOption {
 	return func(m *YOLOModel) {
-		if size > 0 {
-			m.inputSize = size
-			m.inputSizeConfigured = true
-		} else if size == 0 {
-			m.inputSize = 640
-			m.inputSizeConfigured = false
-		}
+		m.setInputSize(size)
 	}
 }
 
 // WithYOLOScoreThreshold sets the minimum confidence score in [0, 1] (default 0.25).
 func WithYOLOScoreThreshold(threshold float64) YOLOOption {
 	return func(m *YOLOModel) {
-		if !math.IsNaN(threshold) && threshold >= 0 && threshold <= 1 {
-			m.scoreThreshold = threshold
-		}
+		m.setScoreThreshold(threshold)
 	}
 }
 
@@ -93,10 +91,7 @@ func WithYOLOIoUThreshold(threshold float64) YOLOOption {
 // WithYOLOLabels sets a custom class label table indexed by class ID.
 func WithYOLOLabels(labels []string) YOLOOption {
 	return func(m *YOLOModel) {
-		if len(labels) > 0 {
-			m.labels = slices.Clone(labels)
-			m.labelsFile = ""
-		}
+		m.setLabels(labels)
 	}
 }
 
@@ -115,34 +110,25 @@ func WithYOLOClasses(classes ...string) YOLOOption {
 	}
 }
 
-// YOLOModel implements Model and ModelConfigurator for YOLOX, YOLOv8/YOLOv9/YOLO11,
-// YOLOv5, and YOLOv10 ONNX object detectors.
+// YOLOModel implements Model and ModelConfigurator for YOLOX,
+// YOLOv8/YOLOv9/YOLO11/YOLO12, YOLOv5, and YOLOv10 ONNX object detectors.
 type YOLOModel struct {
-	yoloType            YOLOType
-	resolvedType        YOLOType
-	inputSize           int
-	inputSizeConfigured bool
-	scoreThreshold      float64
-	iouThreshold        float64
-	labels              []string
-	labelsFile          string
-	classes             map[string]struct{}
-	inputName           string
-	outputName          string
+	objectConfig
+	yoloType     YOLOType
+	resolvedType YOLOType
+	iouThreshold float64
+	outputName   string
 }
 
 // NewYOLOModel constructs a YOLOModel with COCO-80 labels, 640x640 default input,
 // 0.25 score threshold, 0.45 IoU threshold, and automatic variant detection.
 func NewYOLOModel(opts ...YOLOOption) *YOLOModel {
 	m := &YOLOModel{
-		yoloType:       YOLOAuto,
-		resolvedType:   YOLOAuto,
-		inputSize:      640,
-		scoreThreshold: 0.25,
-		iouThreshold:   0.45,
-		labels:         slices.Clone(cocoLabels),
-		inputName:      "images",
-		outputName:     "output0",
+		objectConfig: newObjectConfig(0.25),
+		yoloType:     YOLOAuto,
+		resolvedType: YOLOAuto,
+		iouThreshold: 0.45,
+		outputName:   "output0",
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -156,12 +142,8 @@ func NewYOLOModel(opts ...YOLOOption) *YOLOModel {
 // Configure validates/adopts static input shapes, loads optional label files,
 // selects input/output tensor names, and resolves YOLOAuto from output shapes.
 func (m *YOLOModel) Configure(info SessionInfo) error {
-	if m.labelsFile != "" {
-		loaded, err := loadLabelsFile(m.labelsFile)
-		if err != nil {
-			return err
-		}
-		m.labels = loaded
+	if err := m.loadLabels(); err != nil {
+		return err
 	}
 
 	if len(info.InputNames) > 0 && info.InputNames[0] != "" {
@@ -171,11 +153,9 @@ func (m *YOLOModel) Configure(info SessionInfo) error {
 		m.outputName = info.OutputNames[0]
 	}
 
-	inputSize, err := configureSquareInputSize("yolo", info, m.inputName, m.inputSizeConfigured, m.inputSize)
-	if err != nil {
+	if err := m.configureInputSize("yolo", info); err != nil {
 		return err
 	}
-	m.inputSize = inputSize
 
 	if m.yoloType != YOLOAuto {
 		m.resolvedType = m.yoloType
@@ -213,27 +193,15 @@ func (m *YOLOModel) Prepare(pixels []byte, width, height, bands int) ([]ort.Tens
 		return nil, PreprocessMeta{}, err
 	}
 
-	size := m.inputSize
-	if size <= 0 {
-		size = 640
-	}
-
-	var (
-		data []float32
-		meta PreprocessMeta
-	)
+	size := m.effectiveInputSize()
+	spec := yoloLetterbox
 	if m.resolvedType == YOLOX {
-		data, meta = letterboxToNCHW(pixels, width, height, bands, size, size, 114, false, true, 1.0)
-	} else {
-		data, meta = letterboxToNCHW(pixels, width, height, bands, size, size, 114, true, false, 1.0/255.0)
+		spec = yoloxLetterbox
 	}
+	data, meta := letterboxToNCHW(pixels, width, height, bands, size, size, spec)
 
-	inputName := m.inputName
-	if inputName == "" {
-		inputName = "images"
-	}
 	tensor := ort.Tensor{
-		Name:    inputName,
+		Name:    m.effectiveInputName(),
 		Shape:   []int64{1, 3, int64(size), int64(size)},
 		Float32: data,
 	}
@@ -262,12 +230,14 @@ func (m *YOLOModel) Decode(outputs []ort.Tensor, meta PreprocessMeta) ([]imagor.
 		return nil, fmt.Errorf("yolo: output tensor %q must be float32", outT.Name)
 	}
 
-	d1, d2, err := extract2DShape(outT.Shape)
+	d1, d2, err := extract2DShape("yolo", outT.Shape)
 	if err != nil {
 		return nil, err
 	}
-	if d1 > math.MaxInt/d2 || len(outT.Float32) < d1*d2 {
-		return nil, fmt.Errorf("yolo: output tensor length %d is smaller than %d*%d", len(outT.Float32), d1, d2)
+	if d1 > 0 && d2 > 0 {
+		if d1 > math.MaxInt/d2 || len(outT.Float32) < d1*d2 {
+			return nil, fmt.Errorf("yolo: output tensor length %d is smaller than %d*%d", len(outT.Float32), d1, d2)
+		}
 	}
 
 	variant := m.resolvedType
@@ -280,28 +250,28 @@ func (m *YOLOModel) Decode(outputs []ort.Tensor, meta PreprocessMeta) ([]imagor.
 		if err != nil {
 			return nil, err
 		}
-		if detected == YOLOAuto {
-			variant = YOLOv8
-		} else {
-			variant = detected
+		if detected == YOLOX {
+			return nil, errors.New("yolo: runtime output shape matched YOLOX, but model was not configured as YOLOX before preprocessing; set WithYOLOType(YOLOX) or -onnx-object-type yolox")
 		}
+		variant = detected
 	}
 
+	unmap := newBoxUnmapper(meta)
 	switch variant {
 	case YOLOX:
-		return m.decodeYOLOX(outT.Float32, d1, d2, meta)
+		return m.decodeYOLOX(outT.Float32, d1, d2, meta, unmap)
 	case YOLOv8:
-		return m.decodeYOLOv8(outT.Float32, d1, d2, meta)
+		return m.decodeYOLOv8(outT.Float32, d1, d2, unmap)
 	case YOLOv5:
-		return m.decodeYOLOv5(outT.Float32, d1, d2, meta)
+		return m.decodeYOLOv5(outT.Float32, d1, d2, unmap)
 	case YOLOv10:
-		return m.decodeYOLOv10(outT.Float32, d1, d2, meta)
+		return m.decodeYOLOv10(outT.Float32, d1, d2, unmap)
 	default:
 		return nil, fmt.Errorf("yolo: unsupported variant %s", variant)
 	}
 }
 
-func (m *YOLOModel) decodeYOLOX(data []float32, n, attrs int, meta PreprocessMeta) ([]imagor.DetectorRegion, error) {
+func (m *YOLOModel) decodeYOLOX(data []float32, n, attrs int, meta PreprocessMeta, unmap boxUnmapper) ([]imagor.DetectorRegion, error) {
 	if attrs < 6 {
 		return nil, fmt.Errorf("yolo: yolox output requires at least 6 attributes per proposal, got %d", attrs)
 	}
@@ -309,19 +279,18 @@ func (m *YOLOModel) decodeYOLOX(data []float32, n, attrs int, meta PreprocessMet
 	if inputW <= 0 || inputH <= 0 {
 		inputW, inputH = m.inputSize, m.inputSize
 	}
-	strides := []int{8, 16, 32}
-	g3 := gridCellCount(inputW, inputH, strides)
-	if n != g3 {
-		strides4 := []int{8, 16, 32, 64}
-		g4 := gridCellCount(inputW, inputH, strides4)
-		if n == g4 {
-			strides = strides4
-		} else {
-			return nil, fmt.Errorf("yolo: yolox proposal count %d does not match FPN grid (%d or %d) for input %dx%d", n, g3, g4, inputW, inputH)
-		}
-	}
 
-	scaleX, scaleY := effectiveScales(meta)
+	g3 := gridCellCount(inputW, inputH, yoloxStrides3)
+	g4 := gridCellCount(inputW, inputH, yoloxStrides4)
+	var strides []int
+	switch {
+	case g3 > 0 && n == g3:
+		strides = yoloxStrides3
+	case g4 > 0 && n == g4:
+		strides = yoloxStrides4
+	default:
+		return nil, fmt.Errorf("yolo: yolox proposal count %d does not match FPN grid (%d or %d) for input %dx%d", n, g3, g4, inputW, inputH)
+	}
 
 	var candidates []imagor.DetectorRegion
 	idx := 0
@@ -334,31 +303,21 @@ func (m *YOLOModel) decodeYOLOX(data []float32, n, attrs int, meta PreprocessMet
 				off := idx * attrs
 				idx++
 
-				obj := float64(data[off+4])
-				if !isFinite(obj) || obj <= 0 {
+				row := data[off : off+attrs]
+				bestClass, score, ok := scoreWithObjectness(row, m.scoreThreshold)
+				if !ok {
+					continue
+				}
+				name, ok := m.matchClass(bestClass)
+				if !ok {
 					continue
 				}
 
-				bestClass, bestProb := bestClassScore(data[off+5 : off+attrs])
-				if bestClass < 0 {
-					continue
-				}
-				score := obj * bestProb
-				if !isFinite(score) || score < m.scoreThreshold {
-					continue
-				}
-
-				name := labelForID(m.labels, bestClass)
-				if !classAllowed(m.classes, name) {
-					continue
-				}
-
-				cx := (float64(data[off]) + float64(c)) * fStride
-				cy := (float64(data[off+1]) + float64(r)) * fStride
-				bw := math.Exp(float64(data[off+2])) * fStride
-				bh := math.Exp(float64(data[off+3])) * fStride
-
-				if region, ok := unletterboxRegion(cx-bw/2, cy-bh/2, cx+bw/2, cy+bh/2, score, name, meta, scaleX, scaleY); ok {
+				cx := (float64(row[0]) + float64(c)) * fStride
+				cy := (float64(row[1]) + float64(r)) * fStride
+				bw := math.Exp(float64(row[2])) * fStride
+				bh := math.Exp(float64(row[3])) * fStride
+				if region, ok := unmap.cxcywh(cx, cy, bw, bh, score, name); ok {
 					candidates = append(candidates, region)
 				}
 			}
@@ -367,120 +326,83 @@ func (m *YOLOModel) decodeYOLOX(data []float32, n, attrs int, meta PreprocessMet
 	return nms(candidates, m.iouThreshold), nil
 }
 
-func (m *YOLOModel) decodeYOLOv8(data []float32, d1, d2 int, meta PreprocessMeta) ([]imagor.DetectorRegion, error) {
+func (m *YOLOModel) decodeYOLOv8(data []float32, d1, d2 int, unmap boxUnmapper) ([]imagor.DetectorRegion, error) {
 	channelFirst, err := isYOLOv8ChannelFirst(d1, d2, len(m.labels))
 	if err != nil {
 		return nil, err
 	}
 
-	scaleX, scaleY := effectiveScales(meta)
-
-	var candidates []imagor.DetectorRegion
+	n, attrs, propStep, attrStep := d1, d2, d2, 1
 	if channelFirst {
-		attrs, n := d1, d2
-		numClasses := attrs - 4
-		for i := range n {
-			bestClass := -1
-			bestScore := math.Inf(-1)
-			for c := range numClasses {
-				s := float64(data[(4+c)*n+i])
-				if isFinite(s) && s > bestScore {
-					bestScore = s
-					bestClass = c
-				}
-			}
-			if bestClass < 0 || bestScore < m.scoreThreshold {
-				continue
-			}
-
-			name := labelForID(m.labels, bestClass)
-			if !classAllowed(m.classes, name) {
-				continue
-			}
-
-			cx := float64(data[i])
-			cy := float64(data[n+i])
-			bw := float64(data[2*n+i])
-			bh := float64(data[3*n+i])
-
-			if region, ok := unletterboxRegion(cx-bw/2, cy-bh/2, cx+bw/2, cy+bh/2, bestScore, name, meta, scaleX, scaleY); ok {
-				candidates = append(candidates, region)
-			}
-		}
-	} else {
-		n, attrs := d1, d2
-		for i := range n {
-			off := i * attrs
-			bestClass, bestScore := bestClassScore(data[off+4 : off+attrs])
-			if bestClass < 0 || bestScore < m.scoreThreshold {
-				continue
-			}
-
-			name := labelForID(m.labels, bestClass)
-			if !classAllowed(m.classes, name) {
-				continue
-			}
-
-			cx := float64(data[off])
-			cy := float64(data[off+1])
-			bw := float64(data[off+2])
-			bh := float64(data[off+3])
-
-			if region, ok := unletterboxRegion(cx-bw/2, cy-bh/2, cx+bw/2, cy+bh/2, bestScore, name, meta, scaleX, scaleY); ok {
-				candidates = append(candidates, region)
-			}
-		}
+		attrs, n, propStep, attrStep = d1, d2, 1, d2
 	}
-	return nms(candidates, m.iouThreshold), nil
-}
-
-func (m *YOLOModel) decodeYOLOv5(data []float32, n, attrs int, meta PreprocessMeta) ([]imagor.DetectorRegion, error) {
-	if attrs < 6 {
-		return nil, fmt.Errorf("yolo: yolov5 output requires at least 6 attributes per proposal, got %d", attrs)
+	if n == 0 {
+		return nil, nil
 	}
-
-	scaleX, scaleY := effectiveScales(meta)
+	numClasses := attrs - 4
 
 	var candidates []imagor.DetectorRegion
 	for i := range n {
-		off := i * attrs
-		obj := float64(data[off+4])
-		if !isFinite(obj) || obj <= 0 {
+		base := i * propStep
+		bestClass, score := bestClassScoreStrided(data, base+4*attrStep, numClasses, attrStep)
+		if bestClass < 0 || score < m.scoreThreshold {
 			continue
 		}
-
-		bestClass, bestProb := bestClassScore(data[off+5 : off+attrs])
-		if bestClass < 0 {
+		name, ok := m.matchClass(bestClass)
+		if !ok {
 			continue
 		}
-		score := obj * bestProb
-		if !isFinite(score) || score < m.scoreThreshold {
-			continue
-		}
-
-		name := labelForID(m.labels, bestClass)
-		if !classAllowed(m.classes, name) {
-			continue
-		}
-
-		cx := float64(data[off])
-		cy := float64(data[off+1])
-		bw := float64(data[off+2])
-		bh := float64(data[off+3])
-
-		if region, ok := unletterboxRegion(cx-bw/2, cy-bh/2, cx+bw/2, cy+bh/2, score, name, meta, scaleX, scaleY); ok {
+		if region, ok := unmap.cxcywh(
+			float64(data[base]),
+			float64(data[base+attrStep]),
+			float64(data[base+2*attrStep]),
+			float64(data[base+3*attrStep]),
+			score,
+			name,
+		); ok {
 			candidates = append(candidates, region)
 		}
 	}
 	return nms(candidates, m.iouThreshold), nil
 }
 
-func (m *YOLOModel) decodeYOLOv10(data []float32, n, attrs int, meta PreprocessMeta) ([]imagor.DetectorRegion, error) {
+func (m *YOLOModel) decodeYOLOv5(data []float32, n, attrs int, unmap boxUnmapper) ([]imagor.DetectorRegion, error) {
+	if attrs < 6 {
+		return nil, fmt.Errorf("yolo: yolov5 output requires at least 6 attributes per proposal, got %d", attrs)
+	}
+	if n == 0 {
+		return nil, nil
+	}
+
+	var candidates []imagor.DetectorRegion
+	for i := range n {
+		off := i * attrs
+		row := data[off : off+attrs]
+		bestClass, score, ok := scoreWithObjectness(row, m.scoreThreshold)
+		if !ok {
+			continue
+		}
+		name, ok := m.matchClass(bestClass)
+		if !ok {
+			continue
+		}
+		if region, ok := unmap.cxcywh(
+			float64(row[0]), float64(row[1]), float64(row[2]), float64(row[3]),
+			score, name,
+		); ok {
+			candidates = append(candidates, region)
+		}
+	}
+	return nms(candidates, m.iouThreshold), nil
+}
+
+func (m *YOLOModel) decodeYOLOv10(data []float32, n, attrs int, unmap boxUnmapper) ([]imagor.DetectorRegion, error) {
 	if attrs != 6 {
 		return nil, fmt.Errorf("yolo: yolov10 output requires 6 attributes per detection, got %d", attrs)
 	}
-
-	scaleX, scaleY := effectiveScales(meta)
+	if n == 0 {
+		return nil, nil
+	}
 
 	var regions []imagor.DetectorRegion
 	for i := range n {
@@ -493,24 +415,24 @@ func (m *YOLOModel) decodeYOLOv10(data []float32, n, attrs int, meta PreprocessM
 		if !isFinite(rawClass) {
 			continue
 		}
-
-		name := labelForID(m.labels, int(math.Round(rawClass)))
-		if !classAllowed(m.classes, name) {
+		rounded := math.Round(rawClass)
+		if rounded < 0 || rounded > float64(math.MaxInt32) {
 			continue
 		}
-
-		if region, ok := unletterboxRegion(
+		name, ok := m.matchClass(int(rounded))
+		if !ok {
+			continue
+		}
+		if region, ok := unmap.xyxy(
 			float64(data[off]), float64(data[off+1]),
 			float64(data[off+2]), float64(data[off+3]),
-			score, name, meta, scaleX, scaleY,
+			score, name,
 		); ok {
 			regions = append(regions, region)
 		}
 	}
 
-	sort.SliceStable(regions, func(i, j int) bool {
-		return regions[i].Score > regions[j].Score
-	})
+	sortRegionsByScore(regions)
 	return regions, nil
 }
 
@@ -518,6 +440,9 @@ func detectYOLOTypeFromShape(shape []int64, inputSize, numLabels int) (YOLOType,
 	var d1, d2 int64
 	switch len(shape) {
 	case 3:
+		if shape[0] >= 0 && shape[0] != 1 {
+			return YOLOAuto, fmt.Errorf("yolo: unsupported batch size %d in output shape %v (expected 1)", shape[0], shape)
+		}
 		d1, d2 = shape[1], shape[2]
 	case 2:
 		d1, d2 = shape[0], shape[1]
@@ -532,17 +457,23 @@ func detectYOLOTypeFromShape(shape []int64, inputSize, numLabels int) (YOLOType,
 		return YOLOAuto, fmt.Errorf("yolo: unsupported output tensor shape %v", shape)
 	}
 
-	g3, g4 := yoloFPNGridCells(inputSize)
+	g3 := int64(gridCellCount(inputSize, inputSize, yoloxStrides3))
+	g4 := int64(gridCellCount(inputSize, inputSize, yoloxStrides4))
 	isSingleAnchorGrid := d1 > 0 && ((g3 > 0 && d1 == g3) || (g4 > 0 && d1 == g4))
 	isMultiAnchorGrid := d1 > 0 && ((g3 > 0 && d1 == 3*g3) || (g4 > 0 && d1 == 3*g4))
 
-	if d2 == 6 && (d1 < 0 || d1 > 6) && !isSingleAnchorGrid && !isMultiAnchorGrid {
+	if d2 == 6 && !isSingleAnchorGrid && !isMultiAnchorGrid &&
+		(d1 < 0 || d1 < 5 || d1 >= 6) &&
+		!(numLabels > 0 && d1 == int64(4+numLabels)) {
 		return YOLOv10, nil
 	}
-	if d1 > 4 && (d2 < 0 || d2 > d1) {
+	if d2 == 5 && (d1 < 5 || d1 > d2) {
 		return YOLOv8, nil
 	}
-	if d2 >= 5 && (d1 < 0 || d1 > d2) {
+	if d1 >= 5 && (d2 < 5 || d2 > d1) {
+		return YOLOv8, nil
+	}
+	if d2 >= 5 && (d1 < 5 || d1 > d2) {
 		if isSingleAnchorGrid {
 			if numLabels > 0 && d2 == int64(4+numLabels) {
 				return YOLOv8, nil
@@ -557,22 +488,10 @@ func detectYOLOTypeFromShape(shape []int64, inputSize, numLabels int) (YOLOType,
 		}
 		return YOLOv5, nil
 	}
+	if d1 >= 5 && d1 == d2 {
+		return YOLOv8, nil
+	}
 	return YOLOAuto, fmt.Errorf("yolo: unsupported output tensor shape %v", shape)
-}
-
-func yoloFPNGridCells(inputSize int) (g3, g4 int64) {
-	if inputSize <= 0 || inputSize%32 != 0 {
-		return 0, 0
-	}
-	s8 := int64(inputSize / 8)
-	s16 := int64(inputSize / 16)
-	s32 := int64(inputSize / 32)
-	g3 = s8*s8 + s16*s16 + s32*s32
-	if inputSize%64 == 0 {
-		s64 := int64(inputSize / 64)
-		g4 = g3 + s64*s64
-	}
-	return g3, g4
 }
 
 func gridCellCount(w, h int, strides []int) int {
@@ -587,25 +506,6 @@ func gridCellCount(w, h int, strides []int) int {
 		total += (w / s) * (h / s)
 	}
 	return total
-}
-
-func extract2DShape(shape []int64) (int, int, error) {
-	var d1, d2 int64
-	switch len(shape) {
-	case 3:
-		if shape[0] <= 0 {
-			return 0, 0, fmt.Errorf("yolo: invalid output shape %v", shape)
-		}
-		d1, d2 = shape[1], shape[2]
-	case 2:
-		d1, d2 = shape[0], shape[1]
-	default:
-		return 0, 0, fmt.Errorf("yolo: unsupported output shape %v", shape)
-	}
-	if d1 <= 0 || d2 <= 0 {
-		return 0, 0, fmt.Errorf("yolo: invalid output dimensions %v", shape)
-	}
-	return int(d1), int(d2), nil
 }
 
 func isYOLOv8ChannelFirst(d1, d2, numLabels int) (bool, error) {
@@ -625,11 +525,11 @@ func isYOLOv8ChannelFirst(d1, d2, numLabels int) (bool, error) {
 	}
 }
 
-func bestClassScore(scores []float32) (int, float64) {
+func bestClassScoreStrided(data []float32, start, count, step int) (int, float64) {
 	bestClass := -1
 	bestScore := math.Inf(-1)
-	for c, raw := range scores {
-		s := float64(raw)
+	for c := range count {
+		s := float64(data[start+c*step])
 		if isFinite(s) && s > bestScore {
 			bestScore = s
 			bestClass = c
@@ -638,26 +538,57 @@ func bestClassScore(scores []float32) (int, float64) {
 	return bestClass, bestScore
 }
 
-func effectiveScales(meta PreprocessMeta) (float64, float64) {
-	scaleX := meta.ScaleX
-	scaleY := meta.ScaleY
+func scoreWithObjectness(row []float32, threshold float64) (int, float64, bool) {
+	obj := float64(row[4])
+	if !isFinite(obj) || obj <= 0 {
+		return -1, 0, false
+	}
+	bestClass, bestProb := bestClassScoreStrided(row, 5, len(row)-5, 1)
+	if bestClass < 0 {
+		return -1, 0, false
+	}
+	score := obj * bestProb
+	if !isFinite(score) || score < threshold {
+		return -1, 0, false
+	}
+	return bestClass, score, true
+}
+
+type boxUnmapper struct {
+	padLeft float64
+	padTop  float64
+	invW    float64
+	invH    float64
+}
+
+func newBoxUnmapper(meta PreprocessMeta) boxUnmapper {
+	scaleX, scaleY := meta.ScaleX, meta.ScaleY
 	if scaleX <= 0 {
 		scaleX = 1
 	}
 	if scaleY <= 0 {
 		scaleY = 1
 	}
-	return scaleX, scaleY
+	return boxUnmapper{
+		padLeft: meta.PadLeft,
+		padTop:  meta.PadTop,
+		invW:    1 / (scaleX * float64(meta.SrcWidth)),
+		invH:    1 / (scaleY * float64(meta.SrcHeight)),
+	}
 }
 
-func unletterboxRegion(x1, y1, x2, y2, score float64, name string, meta PreprocessMeta, scaleX, scaleY float64) (imagor.DetectorRegion, bool) {
-	srcW, srcH := float64(meta.SrcWidth), float64(meta.SrcHeight)
+func (u boxUnmapper) xyxy(x1, y1, x2, y2, score float64, name string) (imagor.DetectorRegion, bool) {
 	return normalizeRegion(
-		(x1-meta.PadLeft)/scaleX/srcW,
-		(y1-meta.PadTop)/scaleY/srcH,
-		(x2-meta.PadLeft)/scaleX/srcW,
-		(y2-meta.PadTop)/scaleY/srcH,
+		(x1-u.padLeft)*u.invW,
+		(y1-u.padTop)*u.invH,
+		(x2-u.padLeft)*u.invW,
+		(y2-u.padTop)*u.invH,
 		score,
 		name,
 	)
+}
+
+func (u boxUnmapper) cxcywh(cx, cy, bw, bh, score float64, name string) (imagor.DetectorRegion, bool) {
+	hw, hh := bw/2, bh/2
+	return u.xyxy(cx-hw, cy-hh, cx+hw, cy+hh, score, name)
 }

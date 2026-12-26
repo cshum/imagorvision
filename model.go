@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"slices"
+	"sort"
 	"strings"
 
 	"github.com/cshum/imagor"
@@ -181,6 +182,116 @@ func classAllowed(classes map[string]struct{}, name string) bool {
 	}
 	_, ok := classes[strings.ToLower(name)]
 	return ok
+}
+
+func sortRegionsByScore(regions []imagor.DetectorRegion) {
+	sort.SliceStable(regions, func(i, j int) bool {
+		return regions[i].Score > regions[j].Score
+	})
+}
+
+func extract2DShape(prefix string, shape []int64) (int, int, error) {
+	var d1, d2 int64
+	switch len(shape) {
+	case 3:
+		if shape[0] != 1 {
+			return 0, 0, fmt.Errorf("%s: unsupported batch size %d in output shape %v (expected 1)", prefix, shape[0], shape)
+		}
+		d1, d2 = shape[1], shape[2]
+	case 2:
+		d1, d2 = shape[0], shape[1]
+	default:
+		return 0, 0, fmt.Errorf("%s: unsupported output shape %v", prefix, shape)
+	}
+	if d1 < 0 || d2 < 0 || d1 > int64(math.MaxInt) || d2 > int64(math.MaxInt) {
+		return 0, 0, fmt.Errorf("%s: invalid output dimensions %v", prefix, shape)
+	}
+	return int(d1), int(d2), nil
+}
+
+type objectConfig struct {
+	inputSize           int
+	inputSizeConfigured bool
+	scoreThreshold      float64
+	labels              []string
+	labelsFile          string
+	classes             map[string]struct{}
+	inputName           string
+}
+
+func newObjectConfig(scoreThreshold float64) objectConfig {
+	return objectConfig{
+		inputSize:      640,
+		scoreThreshold: scoreThreshold,
+		labels:         slices.Clone(cocoLabels),
+		inputName:      "images",
+	}
+}
+
+func (c *objectConfig) setInputSize(size int) {
+	if size > 0 {
+		c.inputSize = size
+		c.inputSizeConfigured = true
+	} else if size == 0 {
+		c.inputSize = 640
+		c.inputSizeConfigured = false
+	}
+}
+
+func (c *objectConfig) setScoreThreshold(threshold float64) {
+	if !math.IsNaN(threshold) && threshold >= 0 && threshold <= 1 {
+		c.scoreThreshold = threshold
+	}
+}
+
+func (c *objectConfig) setLabels(labels []string) {
+	if len(labels) > 0 {
+		c.labels = slices.Clone(labels)
+		c.labelsFile = ""
+	}
+}
+
+func (c *objectConfig) loadLabels() error {
+	if c.labelsFile == "" {
+		return nil
+	}
+	loaded, err := loadLabelsFile(c.labelsFile)
+	if err != nil {
+		return err
+	}
+	c.labels = loaded
+	return nil
+}
+
+func (c *objectConfig) configureInputSize(prefix string, info SessionInfo) error {
+	size, err := configureSquareInputSize(prefix, info, c.inputName, c.inputSizeConfigured, c.inputSize)
+	if err != nil {
+		return err
+	}
+	c.inputSize = size
+	return nil
+}
+
+func (c *objectConfig) effectiveInputSize() int {
+	if c.inputSize > 0 {
+		return c.inputSize
+	}
+	return 640
+}
+
+func (c *objectConfig) effectiveInputName() string {
+	if c.inputName != "" {
+		return c.inputName
+	}
+	return "images"
+}
+
+func (c *objectConfig) matchClass(id int) (string, bool) {
+	name := labelForID(c.labels, id)
+	if !classAllowed(c.classes, name) {
+		return "", false
+	}
+	return name, true
 }
 
 func configureSquareInputSize(prefix string, info SessionInfo, inputName string, configured bool, currentSize int) (int, error) {

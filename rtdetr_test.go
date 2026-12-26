@@ -489,6 +489,13 @@ func TestRTDETRDecodeLogits(t *testing.T) {
 				},
 			},
 			{
+				name: "unsupported batch size",
+				outputs: []ort.Tensor{
+					{Name: "logits", Shape: []int64{2, 1, 2}, Float32: []float32{1, 2, 3, 4}},
+					{Name: "pred_boxes", Shape: []int64{2, 1, 4}, Float32: make([]float32, 8)},
+				},
+			},
+			{
 				name: "zero query dimension",
 				outputs: []ort.Tensor{
 					{Name: "logits", Shape: []int64{1, 0, 2}, Float32: []float32{}},

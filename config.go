@@ -12,11 +12,17 @@ package imagoronnx
 
 import (
 	"flag"
+	"fmt"
 	"strings"
 
 	"github.com/cshum/imagor"
+	"github.com/cshum/imagoronnx/ort"
 	"go.uber.org/zap"
 )
+
+var supportedObjectTypes = []string{
+	"auto", "rtdetr", "dfine", "yolox", "yolov8", "yolov9", "yolo11", "yolo12", "yolov5", "yolov10",
+}
 
 // WithONNX is a config.Option that registers ONNX face and object detector
 // flags and wires enabled detectors into any imagor.DetectorAdder processor
@@ -35,9 +41,9 @@ func WithONNX(fs *flag.FlagSet, cb func() (*zap.Logger, bool)) imagor.Option {
 		"intersection-over-union threshold for face NMS")
 
 	objectModel := fs.String("onnx-object-model", "",
-		"path to an ONNX object detection model (RT-DETR, D-FINE, YOLOX, YOLOv8/YOLOv9/YOLO11, YOLOv5, or YOLOv10)")
+		"path to an ONNX object detection model (RT-DETR, D-FINE, YOLOX, YOLOv8/YOLOv9/YOLO11/YOLO12, YOLOv5, or YOLOv10)")
 	objectType := fs.String("onnx-object-type", "auto",
-		"object detection model architecture (auto, rtdetr, dfine, yolox, yolov8, yolov9, yolo11, yolov5, yolov10)")
+		fmt.Sprintf("object detection model architecture (%s)", strings.Join(supportedObjectTypes, ", ")))
 	objectLabels := fs.String("onnx-object-labels", "",
 		"optional path to a newline-delimited class labels file (defaults to COCO-80)")
 	objectInputSize := fs.Int("onnx-object-input-size", 0,
@@ -155,4 +161,32 @@ func buildObjectModel(
 	default:
 		return &invalidObjectModel{err: newInvalidObjectTypeError(rawType)}
 	}
+}
+
+type invalidObjectModel struct {
+	err error
+}
+
+func (m *invalidObjectModel) Configure(SessionInfo) error {
+	return m.err
+}
+
+func (m *invalidObjectModel) OutputNames() []string {
+	return nil
+}
+
+func (m *invalidObjectModel) Prepare([]byte, int, int, int) ([]ort.Tensor, PreprocessMeta, error) {
+	return nil, PreprocessMeta{}, m.err
+}
+
+func (m *invalidObjectModel) Decode([]ort.Tensor, PreprocessMeta) ([]imagor.DetectorRegion, error) {
+	return nil, m.err
+}
+
+func newInvalidObjectTypeError(raw string) error {
+	return fmt.Errorf(
+		"imagoronnx: unsupported -onnx-object-type %q (supported: %s)",
+		raw,
+		strings.Join(supportedObjectTypes, ", "),
+	)
 }
