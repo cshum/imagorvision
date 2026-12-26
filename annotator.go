@@ -82,12 +82,10 @@ func (a *Annotator) Name() string {
 // Startup initializes the ONNX Runtime session and optional content-hashed
 // result cache. Calling Startup on an already started Annotator is a no-op.
 func (a *Annotator) Startup(_ context.Context) error {
-	return a.runner.startup(a.model, func() error {
-		if !isValidAnnotatorName(a.name) {
-			return fmt.Errorf("imagorvision: invalid annotator name %q", a.name)
-		}
-		return nil
-	}, "vision annotator initialized", zap.String("name", a.name))
+	if !isValidAnnotatorName(a.name) {
+		return fmt.Errorf("imagorvision: invalid annotator name %q", a.name)
+	}
+	return a.runner.startup(a.model, "vision annotator initialized", zap.String("name", a.name))
 }
 
 // Shutdown closes the ONNX Runtime session and result cache. It is safe to
@@ -128,9 +126,18 @@ func (a *Annotator) Annotate(ctx context.Context, _ string, blob *imagor.Blob, a
 		}
 	}
 
+	cacheArgs := args
+	if canon, ok := a.model.(annotatorArgsCanonicalizer); ok {
+		var err error
+		cacheArgs, err = canon.canonicalArgs(args)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	var cacheKey string
 	if a.runner.cache != nil {
-		cacheKey = annotationCacheKey(width, height, bands, args, frame0)
+		cacheKey = annotationCacheKey(width, height, bands, cacheArgs, frame0)
 		if cached, hit := a.runner.cache.Get(cacheKey); hit {
 			return cloneAnnotationValue(cached), nil
 		}
@@ -182,12 +189,21 @@ func annotationCacheKey(width, height, bands int, args string, pixels []byte) st
 	return string(sum[:])
 }
 
+type annotatorArgsCanonicalizer interface {
+	canonicalArgs(args string) (string, error)
+}
+
 type valueCloner interface {
 	Clone() any
 }
 
 func cloneAnnotationValue(v any) any {
 	switch x := v.(type) {
+	case EmbedResult:
+		return EmbedResult{
+			Dimensions: x.Dimensions,
+			Values:     slices.Clone(x.Values),
+		}
 	case *EmbedResult:
 		if x == nil {
 			return (*EmbedResult)(nil)

@@ -3,6 +3,7 @@ package imagorvision
 import (
 	"context"
 	"math"
+	"net/http"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -135,19 +136,30 @@ func makeRGBBlob(w, h int, r, g, b byte) *imagor.Blob {
 }
 
 type countingAnnotatorModel struct {
-	inner AnnotatorModel
-	calls atomic.Int64
-	fn    func(outputs []ort.Tensor, state any) (any, error)
+	inner          AnnotatorModel
+	configureCalls atomic.Int64
+	prepareCalls   atomic.Int64
+	calls          atomic.Int64
+	fn             func(outputs []ort.Tensor, state any) (any, error)
 }
 
 func (m *countingAnnotatorModel) Configure(info SessionInfo) error {
+	m.configureCalls.Add(1)
 	if cfg, ok := m.inner.(ModelConfigurator); ok {
 		return cfg.Configure(info)
 	}
 	return nil
 }
 
+func (m *countingAnnotatorModel) canonicalArgs(args string) (string, error) {
+	if canon, ok := m.inner.(annotatorArgsCanonicalizer); ok {
+		return canon.canonicalArgs(args)
+	}
+	return args, nil
+}
+
 func (m *countingAnnotatorModel) Prepare(pixels []byte, w, h, bands int, args string) ([]ort.Tensor, any, error) {
+	m.prepareCalls.Add(1)
 	return m.inner.Prepare(pixels, w, h, bands, args)
 }
 
@@ -221,9 +233,29 @@ func TestAnnotatorLifecycleAndGuards(t *testing.T) {
 		err = NewEmbedAnnotator("", WithModelBytes([]byte("corrupt"))).Startup(context.Background())
 		require.Error(t, err)
 
-		err = NewEmbedAnnotator("", WithModelBytes(onnxBytes), WithCacheSize(math.MaxInt)).Startup(context.Background())
+		counter := &countingAnnotatorModel{inner: NewEmbedModel()}
+		a := NewAnnotator("embed", counter, WithModelBytes(onnxBytes), WithCacheSize(math.MaxInt))
+		err = a.Startup(context.Background())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "cache size")
+		assert.Equal(t, int64(0), counter.configureCalls.Load(), "overflowing cacheSize must fail before loading session or calling Configure")
+
+		corruptWithCache := NewEmbedAnnotator("", WithModelBytes([]byte("corrupt")), WithCacheSize(16))
+		require.Error(t, corruptWithCache.Startup(context.Background()))
+		assert.Nil(t, corruptWithCache.runner.cache)
+	})
+
+	t.Run("isNilInterface rejects nil pointers and funcs but allows zero slice and map receivers", func(t *testing.T) {
+		var nilFn func()
+		var nilSlice []string
+		var nilMap map[string]int
+
+		assert.True(t, isNilInterface(nil))
+		assert.True(t, isNilInterface((*EmbedModel)(nil)))
+		assert.True(t, isNilInterface(nilFn))
+		assert.False(t, isNilInterface(NewEmbedModel()))
+		assert.False(t, isNilInterface(nilSlice))
+		assert.False(t, isNilInterface(nilMap))
 	})
 
 	t.Run("NewClassifyAnnotator wires default ClassifyModel and options", func(t *testing.T) {
@@ -554,10 +586,113 @@ func TestAnnotatorCacheNilAndTTL(t *testing.T) {
 		var nilEmbed *EmbedResult
 		assert.Equal(t, nilEmbed, cloneAnnotationValue(nilEmbed))
 
+		origVal := EmbedResult{Dimensions: 2, Values: []float32{3, 4}}
+		clonedVal := cloneAnnotationValue(origVal).(EmbedResult)
+		clonedVal.Values[0] = 99
+		assert.Equal(t, float32(3), origVal.Values[0])
+
 		orig := &EmbedResult{Dimensions: 2, Values: []float32{1, 2}}
 		cloned := cloneAnnotationValue(orig).(*EmbedResult)
 		require.NotSame(t, orig, cloned)
 		cloned.Values[0] = 42
 		assert.Equal(t, float32(1), orig.Values[0])
+	})
+}
+
+func TestAnnotatorCanonicalArgsAndFastFail(t *testing.T) {
+	t.Run("classify default and whitespace-equivalent args share one cache entry", func(t *testing.T) {
+		clsBytes := buildTestPoolONNX("pixel_values", 16, "logits", false)
+		counter := &countingAnnotatorModel{
+			inner: NewClassifyModel(
+				WithClassifyPreprocess(PreprocessRaw),
+				WithClassifyLabels([]string{"red", "green", "blue"}),
+				WithClassifyTopK(5),
+			),
+		}
+		a := NewAnnotator("classify", counter, WithModelBytes(clsBytes), WithCacheSize(16))
+		require.NoError(t, a.Startup(context.Background()))
+		defer func() { require.NoError(t, a.Shutdown(context.Background())) }()
+
+		blob := makeRGBBlob(16, 16, 255, 0, 0)
+
+		v1, err := a.Annotate(context.Background(), "img.jpg", blob, "")
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), counter.prepareCalls.Load())
+		assert.Equal(t, int64(1), counter.calls.Load())
+		a.runner.cache.Wait()
+
+		v2, err := a.Annotate(context.Background(), "img.jpg", blob, "5")
+		require.NoError(t, err)
+		assert.Equal(t, v1, v2)
+
+		v3, err := a.Annotate(context.Background(), "img.jpg", blob, " 5 ")
+		require.NoError(t, err)
+		assert.Equal(t, v1, v3)
+		assert.Equal(t, int64(1), counter.prepareCalls.Load())
+		assert.Equal(t, int64(1), counter.calls.Load())
+	})
+
+	t.Run("embed whitespace-equivalent args share one cache entry and invalid args fail fast before Prepare", func(t *testing.T) {
+		onnxBytes := buildTestPoolONNX("pixel_values", 16, "image_embeds", false)
+		counter := &countingAnnotatorModel{
+			inner: NewEmbedModel(WithEmbedPreprocess(PreprocessRaw)),
+		}
+		a := NewAnnotator("embed", counter, WithModelBytes(onnxBytes), WithCacheSize(16))
+		require.NoError(t, a.Startup(context.Background()))
+		defer func() { require.NoError(t, a.Shutdown(context.Background())) }()
+
+		blob := makeRGBBlob(16, 16, 255, 0, 0)
+
+		_, err := a.Annotate(context.Background(), "img.jpg", blob, "bad")
+		var imgErr imagor.Error
+		require.ErrorAs(t, err, &imgErr)
+		assert.Equal(t, http.StatusBadRequest, imgErr.Code)
+		assert.Equal(t, int64(0), counter.prepareCalls.Load())
+		assert.Equal(t, int64(0), counter.calls.Load())
+
+		v1, err := a.Annotate(context.Background(), "img.jpg", blob, "")
+		require.NoError(t, err)
+		a.runner.cache.Wait()
+
+		v2, err := a.Annotate(context.Background(), "img.jpg", blob, "  ")
+		require.NoError(t, err)
+		assert.Equal(t, v1, v2)
+		assert.Equal(t, int64(1), counter.prepareCalls.Load())
+		assert.Equal(t, int64(1), counter.calls.Load())
+	})
+
+	t.Run("classify invalid args fail fast with 400 without caching or breaking valid cache", func(t *testing.T) {
+		clsBytes := buildTestPoolONNX("pixel_values", 16, "logits", false)
+		counter := &countingAnnotatorModel{
+			inner: NewClassifyModel(
+				WithClassifyPreprocess(PreprocessRaw),
+				WithClassifyLabels([]string{"red", "green", "blue"}),
+			),
+		}
+		a := NewAnnotator("classify", counter, WithModelBytes(clsBytes), WithCacheSize(16))
+		require.NoError(t, a.Startup(context.Background()))
+		defer func() { require.NoError(t, a.Shutdown(context.Background())) }()
+
+		blob := makeRGBBlob(16, 16, 0, 255, 0)
+
+		for _, badArgs := range []string{"0", "9999", "abc"} {
+			_, err := a.Annotate(context.Background(), "img.jpg", blob, badArgs)
+			var imgErr imagor.Error
+			require.ErrorAs(t, err, &imgErr, "args=%q", badArgs)
+			assert.Equal(t, http.StatusBadRequest, imgErr.Code, "args=%q", badArgs)
+		}
+		assert.Equal(t, int64(0), counter.prepareCalls.Load())
+		assert.Equal(t, int64(0), counter.calls.Load())
+
+		v1, err := a.Annotate(context.Background(), "img.jpg", blob, "2")
+		require.NoError(t, err)
+		require.Len(t, v1.([]ClassifyPrediction), 2)
+		a.runner.cache.Wait()
+
+		v2, err := a.Annotate(context.Background(), "img.jpg", blob, " 2 ")
+		require.NoError(t, err)
+		assert.Equal(t, v1, v2)
+		assert.Equal(t, int64(1), counter.prepareCalls.Load())
+		assert.Equal(t, int64(1), counter.calls.Load())
 	})
 }

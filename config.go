@@ -55,12 +55,13 @@ func WithVision(fs *flag.FlagSet, cb func() (*zap.Logger, bool)) imagor.Option {
 	objectClasses := fs.String("vision-object-classes", "",
 		"optional comma-separated class name allowlist for object detection")
 
+	preprocessNames := strings.Join(preprocessPresetNames(), ", ")
 	embedModel := fs.String("vision-embed-model", "",
 		"path to a single-input ONNX image embedding model (enables filters:embed() on /meta)")
 	embedInputSize := fs.Int("vision-embed-input-size", 0,
 		"square input size in pixels for the embedding model (0 auto-detects from model or defaults to 224)")
 	embedPreprocess := fs.String("vision-embed-preprocess", "clip",
-		fmt.Sprintf("image preprocessing preset for embedding (%s)", strings.Join(supportedPreprocessPresets, ", ")))
+		fmt.Sprintf("image preprocessing preset for embedding (%s)", preprocessNames))
 	embedOutput := fs.String("vision-embed-output", "",
 		"optional ONNX output tensor name for embedding (auto-selected when empty)")
 	embedDisableNormalize := fs.Bool("vision-embed-disable-normalize", false,
@@ -73,11 +74,11 @@ func WithVision(fs *flag.FlagSet, cb func() (*zap.Logger, bool)) imagor.Option {
 	classifyInputSize := fs.Int("vision-classify-input-size", 0,
 		"square input size in pixels for the classification model (0 auto-detects from model or defaults to 224)")
 	classifyPreprocess := fs.String("vision-classify-preprocess", "imagenet",
-		fmt.Sprintf("image preprocessing preset for classification (%s)", strings.Join(supportedPreprocessPresets, ", ")))
+		fmt.Sprintf("image preprocessing preset for classification (%s)", preprocessNames))
 	classifyOutput := fs.String("vision-classify-output", "",
 		"optional ONNX output tensor name for classification (auto-selected when empty)")
 	classifyActivation := fs.String("vision-classify-activation", "softmax",
-		fmt.Sprintf("score activation for classification outputs (%s)", strings.Join(supportedClassifyActivations, ", ")))
+		fmt.Sprintf("score activation for classification outputs (%s)", strings.Join(classifyActivationNames[:], ", ")))
 	classifyTopK := fs.Int("vision-classify-top-k", defaultClassifyTopK,
 		"default number of top classification predictions to return")
 	classifyScoreThreshold := fs.Float64("vision-classify-score-threshold", 0,
@@ -233,23 +234,23 @@ func parsePreprocessPreset(flagName, raw string, fallback PreprocessPreset) (Pre
 		"imagorvision: unsupported %s %q (supported: %s)",
 		flagName,
 		raw,
-		strings.Join(supportedPreprocessPresets, ", "),
+		strings.Join(preprocessPresetNames(), ", "),
 	)
 }
 
 func parseClassifyActivation(raw string) (ClassifyActivation, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", "softmax":
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
 		return ActivationSoftmax, nil
-	case "sigmoid":
-		return ActivationSigmoid, nil
-	case "none":
-		return ActivationNone, nil
-	default:
-		return ActivationSoftmax, fmt.Errorf(
-			"imagorvision: unsupported -vision-classify-activation %q (supported: %s)",
-			raw,
-			strings.Join(supportedClassifyActivations, ", "),
-		)
 	}
+	for i, name := range classifyActivationNames {
+		if name == trimmed {
+			return ClassifyActivation(i), nil
+		}
+	}
+	return ActivationSoftmax, fmt.Errorf(
+		"imagorvision: unsupported -vision-classify-activation %q (supported: %s)",
+		raw,
+		strings.Join(classifyActivationNames[:], ", "),
+	)
 }

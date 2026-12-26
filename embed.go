@@ -24,14 +24,6 @@ type EmbedResult struct {
 	Values     []float32 `json:"values"`
 }
 
-// Clone returns a deep copy of EmbedResult.
-func (r EmbedResult) Clone() any {
-	return EmbedResult{
-		Dimensions: r.Dimensions,
-		Values:     slices.Clone(r.Values),
-	}
-}
-
 // EmbedOption configures an EmbedModel.
 type EmbedOption func(*EmbedModel)
 
@@ -57,13 +49,6 @@ func WithEmbedNormalize(normalize bool) EmbedOption {
 	}
 }
 
-// WithEmbedInputName sets the expected ONNX input tensor name.
-func WithEmbedInputName(name string) EmbedOption {
-	return func(m *EmbedModel) {
-		m.setInputName(name)
-	}
-}
-
 // WithEmbedOutputName selects a specific ONNX output tensor by name.
 func WithEmbedOutputName(name string) EmbedOption {
 	return func(m *EmbedModel) {
@@ -82,7 +67,7 @@ type EmbedModel struct {
 // normalization enabled, and 224x224 fallback input size.
 func NewEmbedModel(opts ...EmbedOption) *EmbedModel {
 	m := &EmbedModel{
-		imageModelConfig: newImageModelConfig(PreprocessCLIP, "pixel_values", "image_embeds"),
+		imageModelConfig: newImageModelConfig(PreprocessCLIP, "image_embeds"),
 		normalize:        true,
 	}
 	for _, opt := range opts {
@@ -104,10 +89,17 @@ func (m *EmbedModel) OutputNames() []string {
 	return []string{m.outputName}
 }
 
+func (m *EmbedModel) canonicalArgs(args string) (string, error) {
+	if strings.TrimSpace(args) != "" {
+		return "", imagor.NewError("embed takes no arguments", http.StatusBadRequest)
+	}
+	return "", nil
+}
+
 // Prepare validates args and pixels and builds a normalized NCHW float32 input tensor.
 func (m *EmbedModel) Prepare(pixels []byte, width, height, bands int, args string) ([]ort.Tensor, any, error) {
-	if strings.TrimSpace(args) != "" {
-		return nil, nil, imagor.NewError("embed takes no arguments", http.StatusBadRequest)
+	if _, err := m.canonicalArgs(args); err != nil {
+		return nil, nil, err
 	}
 	tensors, err := m.prepareImageTensor("imagorvision: embed", pixels, width, height, bands)
 	if err != nil {

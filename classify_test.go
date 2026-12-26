@@ -110,16 +110,13 @@ func TestClassifyModelConfigure(t *testing.T) {
 		assert.Equal(t, []string{"logits"}, m.OutputNames())
 	})
 
-	t.Run("empty input and output name options reset to defaults", func(t *testing.T) {
+	t.Run("empty output name option resets to default", func(t *testing.T) {
 		m := NewClassifyModel(
-			WithClassifyInputName("custom_in"),
-			WithClassifyInputName(""),
 			WithClassifyOutputName("custom_out"),
 			WithClassifyOutputName(""),
 		)
 		assert.Equal(t, "pixel_values", m.inputName)
 		assert.Equal(t, []string{"logits"}, m.OutputNames())
-		assert.Equal(t, "", m.configuredInputName)
 		assert.Equal(t, "", m.configuredOutputName)
 	})
 }

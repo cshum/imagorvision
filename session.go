@@ -45,7 +45,7 @@ type sessionRunner[V any] struct {
 	cache   *ristretto.Cache[string, V]
 }
 
-func (r *sessionRunner[V]) startup(model any, preCheck func() error, logMsg string, extraFields ...zap.Field) error {
+func (r *sessionRunner[V]) startup(model any, logMsg string, extraFields ...zap.Field) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -55,20 +55,17 @@ func (r *sessionRunner[V]) startup(model any, preCheck func() error, logMsg stri
 	if r.initErr != nil {
 		return r.initErr
 	}
-	if preCheck != nil {
-		if err := preCheck(); err != nil {
-			return err
-		}
-	}
 
-	sess, err := r.openSession(model)
+	cache, err := newCache[V](r.cacheSize)
 	if err != nil {
 		return err
 	}
 
-	cache, err := newCache[V](r.cacheSize)
+	sess, err := r.openSession(model)
 	if err != nil {
-		_ = sess.Close()
+		if cache != nil {
+			cache.Close()
+		}
 		return err
 	}
 
@@ -194,7 +191,7 @@ func isNilInterface(v any) bool {
 	}
 	rv := reflect.ValueOf(v)
 	switch rv.Kind() {
-	case reflect.Pointer, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan:
+	case reflect.Pointer, reflect.Func:
 		return rv.IsNil()
 	default:
 		return false

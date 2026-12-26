@@ -54,7 +54,7 @@ func NewObjectDetector(modelPath string, opts ...Option) *Detector {
 // Startup initializes the ONNX Runtime session and optional result cache.
 // Calling Startup on an already started Detector is a no-op.
 func (d *Detector) Startup(_ context.Context) error {
-	return d.runner.startup(d.model, nil, "vision detector initialized")
+	return d.runner.startup(d.model, "vision detector initialized")
 }
 
 // Shutdown closes the ONNX Runtime session and result cache. It is safe to
