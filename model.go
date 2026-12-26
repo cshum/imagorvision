@@ -76,7 +76,10 @@ func roundScore(score float64) float64 {
 		return 0
 	}
 	if math.Abs(score) <= math.MaxFloat64/10000 {
-		return math.Round(score*10000) / 10000
+		score = math.Round(score*10000) / 10000
+	}
+	if score == 0 {
+		return 0
 	}
 	return score
 }

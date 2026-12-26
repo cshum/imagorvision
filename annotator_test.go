@@ -521,7 +521,7 @@ func TestAnnotatorCacheNilAndTTL(t *testing.T) {
 	})
 
 	t.Run("cache TTL expires entries", func(t *testing.T) {
-		const ttl = 50 * time.Millisecond
+		const ttl = 150 * time.Millisecond
 		counter := &countingAnnotatorModel{
 			inner: NewEmbedModel(WithEmbedPreprocess(PreprocessRaw)),
 		}

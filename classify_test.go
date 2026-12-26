@@ -251,6 +251,16 @@ func TestClassifyModelDecode(t *testing.T) {
 		predsZero := rawZero.([]ClassifyPrediction)
 		require.NotNil(t, predsZero)
 		assert.Empty(t, predsZero)
+
+		rawNegZero, err := mDefault.Decode([]ort.Tensor{{
+			Name:    "logits",
+			Shape:   []int64{1},
+			Float32: []float32{-0.00001},
+		}}, 1)
+		require.NoError(t, err)
+		predsNegZero := rawNegZero.([]ClassifyPrediction)
+		require.Len(t, predsNegZero, 1)
+		assert.False(t, math.Signbit(predsNegZero[0].Score), "tiny negative score must round to +0, not -0")
 	})
 
 	t.Run("threshold filtering returns non-nil empty slice for JSON []", func(t *testing.T) {
