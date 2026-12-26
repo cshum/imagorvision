@@ -69,12 +69,12 @@ func TestDetectorLifecycle(t *testing.T) {
 
 	t.Run("model source options are last-option-wins", func(t *testing.T) {
 		d1 := NewDetector(NewYuNetModel(), WithModelBytes(defaultYuNetModel), WithModelPath("/nonexistent.onnx"))
-		assert.Equal(t, "/nonexistent.onnx", d1.modelPath)
-		assert.Nil(t, d1.modelBytes)
+		assert.Equal(t, "/nonexistent.onnx", d1.runner.modelPath)
+		assert.Nil(t, d1.runner.modelBytes)
 
 		d2 := NewDetector(NewYuNetModel(), WithModelPath("/nonexistent.onnx"), WithModelBytes(defaultYuNetModel))
-		assert.Equal(t, "", d2.modelPath)
-		assert.NotEmpty(t, d2.modelBytes)
+		assert.Equal(t, "", d2.runner.modelPath)
+		assert.NotEmpty(t, d2.runner.modelBytes)
 		require.NoError(t, d2.Startup(context.Background()))
 		require.NoError(t, d2.Shutdown(context.Background()))
 	})
@@ -202,7 +202,7 @@ func TestDetectorCacheDebugAndConcurrency(t *testing.T) {
 	r1, err := d.Detect(context.Background(), "people.jpg", people)
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, len(r1), 2)
-	d.cache.Wait()
+	d.runner.cache.Wait()
 
 	origLeft := r1[0].Left
 	r1[0].Left = 0.999
@@ -253,7 +253,7 @@ func TestDetectorCacheTTL(t *testing.T) {
 	r1, err := d.Detect(context.Background(), "ttl.jpg", people)
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, len(r1), 2)
-	d.cache.Wait()
+	d.runner.cache.Wait()
 
 	// Immediately calling Detect with solid pixels returns cached faces.
 	rHit, err := d.Detect(context.Background(), "ttl.jpg", solid)

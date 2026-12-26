@@ -185,3 +185,158 @@ func TestPreprocessHelpers(t *testing.T) {
 		}
 	})
 }
+
+func TestPreprocessPresetAndResizeNormalized(t *testing.T) {
+	t.Run("preset string and parsing", func(t *testing.T) {
+		assert.Equal(t, "imagenet", PreprocessImageNet.String())
+		assert.Equal(t, "clip", PreprocessCLIP.String())
+		assert.Equal(t, "siglip", PreprocessSigLIP.String())
+		assert.Equal(t, "raw", PreprocessRaw.String())
+		assert.Equal(t, "preprocess(99)", PreprocessPreset(99).String())
+
+		for _, tc := range []struct {
+			raw  string
+			want PreprocessPreset
+		}{
+			{raw: "", want: PreprocessCLIP},
+			{raw: "imagenet", want: PreprocessImageNet},
+			{raw: " CLIP ", want: PreprocessCLIP},
+			{raw: "SigLIP", want: PreprocessSigLIP},
+			{raw: "raw", want: PreprocessRaw},
+		} {
+			got, err := parsePreprocessPreset("-vision-embed-preprocess", tc.raw, PreprocessCLIP)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		}
+
+		_, err := parsePreprocessPreset("-vision-embed-preprocess", "unknown", PreprocessImageNet)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "-vision-embed-preprocess")
+		assert.Contains(t, err.Error(), "unknown")
+	})
+
+	t.Run("all presets 1:1 fast path exact normalization and RGBA alpha ignored", func(t *testing.T) {
+		// 1x1 RGBA pixel (255, 128, 0, 42)
+		src := []byte{255, 128, 0, 42}
+		presets := []struct {
+			preset PreprocessPreset
+			mean   [3]float64
+			std    [3]float64
+		}{
+			{PreprocessImageNet, [3]float64{0.485, 0.456, 0.406}, [3]float64{0.229, 0.224, 0.225}},
+			{PreprocessCLIP, [3]float64{0.48145466, 0.4578275, 0.40821073}, [3]float64{0.26862954, 0.26130258, 0.27577711}},
+			{PreprocessSigLIP, [3]float64{0.5, 0.5, 0.5}, [3]float64{0.5, 0.5, 0.5}},
+			{PreprocessRaw, [3]float64{0, 0, 0}, [3]float64{1, 1, 1}},
+		}
+		for _, tc := range presets {
+			t.Run(tc.preset.String(), func(t *testing.T) {
+				out := resizeNormalizedNCHW(src, 1, 1, 4, 1, 1, tc.preset.spec())
+				require.Len(t, out, 3)
+				rgb := [3]float64{255.0 / 255.0, 128.0 / 255.0, 0.0 / 255.0}
+				for c := range 3 {
+					want := (rgb[c] - tc.mean[c]) / tc.std[c]
+					assert.InDelta(t, want, float64(out[c]), 1e-5)
+				}
+			})
+		}
+	})
+
+	t.Run("center crop drops outer bands on landscape image", func(t *testing.T) {
+		// 8x4 RGB: columns 0..1 and 6..7 are red (255,0,0); middle 4x4 (columns 2..5) is green (0,255,0).
+		src := make([]byte, 8*4*3)
+		for y := range 4 {
+			for x := range 8 {
+				i := (y*8 + x) * 3
+				if x >= 2 && x <= 5 {
+					src[i+1] = 255
+				} else {
+					src[i+0] = 255
+				}
+			}
+		}
+		// Center-crop spec with Raw normalization: 2x2 output should see ONLY green (0, 1, 0).
+		spec := preprocessSpec{centerCrop: true, mean: [3]float32{0, 0, 0}, std: [3]float32{1, 1, 1}}
+		out := resizeNormalizedNCHW(src, 8, 4, 3, 2, 2, spec)
+		require.Len(t, out, 3*4)
+		for i := range 4 {
+			assert.InDelta(t, 0.0, float64(out[i]), 1e-5)
+			assert.InDelta(t, 1.0, float64(out[4+i]), 1e-5)
+			assert.InDelta(t, 0.0, float64(out[8+i]), 1e-5)
+		}
+	})
+
+	t.Run("center crop drops top and bottom bands on portrait image", func(t *testing.T) {
+		// 4x8 RGB: rows 0..1 and 6..7 are red; middle 4x4 (rows 2..5) is blue (0,0,255).
+		src := make([]byte, 4*8*3)
+		for y := range 8 {
+			for x := range 4 {
+				i := (y*4 + x) * 3
+				if y >= 2 && y <= 5 {
+					src[i+2] = 255
+				} else {
+					src[i+0] = 255
+				}
+			}
+		}
+		spec := preprocessSpec{centerCrop: true, mean: [3]float32{0, 0, 0}, std: [3]float32{1, 1, 1}}
+		out := resizeNormalizedNCHW(src, 4, 8, 3, 2, 2, spec)
+		require.Len(t, out, 3*4)
+		for i := range 4 {
+			assert.InDelta(t, 0.0, float64(out[i]), 1e-5)
+			assert.InDelta(t, 0.0, float64(out[4+i]), 1e-5)
+			assert.InDelta(t, 1.0, float64(out[8+i]), 1e-5)
+		}
+	})
+
+	t.Run("stretch resize keeps outer bands across full width", func(t *testing.T) {
+		// 4x2 RGBA: left half (x=0,1) is red (255,0,0), right half (x=2,3) is blue (0,0,255).
+		src := make([]byte, 4*2*4)
+		for y := range 2 {
+			for x := range 4 {
+				i := (y*4 + x) * 4
+				if x < 2 {
+					src[i+0] = 255
+				} else {
+					src[i+2] = 255
+				}
+				src[i+3] = 123
+			}
+		}
+		// Stretch to 2x2 with SigLIP ([-1, 1]): left col is (+1, -1, -1), right col is (-1, -1, +1).
+		out := resizeNormalizedNCHW(src, 4, 2, 4, 2, 2, PreprocessSigLIP.spec())
+		require.Len(t, out, 3*4)
+		for y := range 2 {
+			left := y * 2
+			right := y*2 + 1
+			assert.InDelta(t, 1.0, float64(out[left]), 1e-5)
+			assert.InDelta(t, -1.0, float64(out[4+left]), 1e-5)
+			assert.InDelta(t, -1.0, float64(out[8+left]), 1e-5)
+
+			assert.InDelta(t, -1.0, float64(out[right]), 1e-5)
+			assert.InDelta(t, -1.0, float64(out[4+right]), 1e-5)
+			assert.InDelta(t, 1.0, float64(out[8+right]), 1e-5)
+		}
+	})
+
+	t.Run("upscaling 2x2 to 4x4 in stretch and center-crop modes", func(t *testing.T) {
+		// 2x2 RGB: left column is black (0,0,0), right column is white (255,255,255).
+		src := []byte{
+			0, 0, 0, 255, 255, 255,
+			0, 0, 0, 255, 255, 255,
+		}
+		for _, centerCrop := range []bool{false, true} {
+			spec := preprocessSpec{centerCrop: centerCrop, mean: [3]float32{0, 0, 0}, std: [3]float32{1, 1, 1}}
+			out := resizeNormalizedNCHW(src, 2, 2, 3, 4, 4, spec)
+			require.Len(t, out, 3*16)
+			// Half-pixel aligned bilinear coordinates for 2 -> 4: sx = [-0.25 (clamped 0), 0.25, 0.75, 1.25 (clamped 1)].
+			wantCols := [4]float64{0.0, 0.25, 0.75, 1.0}
+			for c := range 3 {
+				for y := range 4 {
+					for x := range 4 {
+						assert.InDelta(t, wantCols[x], float64(out[c*16+y*4+x]), 1e-5)
+					}
+				}
+			}
+		}
+	})
+}

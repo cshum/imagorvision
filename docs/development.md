@@ -1,6 +1,6 @@
 # Build from source and Go library guide
 
-Use this guide to build `imagorvision` locally, embed detectors in a custom Go server, or implement a custom ONNX `Model`.
+Use this guide to build `imagorvision` locally, embed detectors and metadata annotators in a custom Go server, or implement a custom ONNX `Model` or `AnnotatorModel`.
 
 ## Build from source
 
@@ -43,7 +43,7 @@ docker run --rm imagorvision-test go test -race -v ./...
 
 ### Wire into `config.CreateServer`
 
-Place `imagorvision.WithVision` after `vipsconfig.WithVips` so the `vipsprocessor.Processor` already exists when it attaches detectors:
+Place `imagorvision.WithVision` after `vipsconfig.WithVips` so the `vipsprocessor.Processor` already exists when it attaches detectors and metadata annotators:
 
 ```go
 package main
@@ -108,3 +108,34 @@ objectDetector := imagorvision.NewDetector(
 ### Implement a custom ONNX `Model`
 
 Implement `imagorvision.Model` and pass it to `imagorvision.NewDetector`. Implement `imagorvision.ModelConfigurator` as well if your model needs to inspect `SessionInfo` input and output shapes at startup. `Detector` manages session lifecycle, threading, caching, and region bounds validation, so your model stays pure Go with no cgo code.
+
+### Construct metadata annotators in Go
+
+Use `NewEmbedAnnotator` and `NewClassifyAnnotator` for default model settings, or pass `NewEmbedModel(...)` and `NewClassifyModel(...)` to `NewAnnotator` to customize preprocessing, labels, activation, or filter name:
+
+```go
+embedAnnotator := imagorvision.NewEmbedAnnotator(
+	"/models/clip-vit-b32-vision.onnx",
+	imagorvision.WithThreads(2),
+	imagorvision.WithCacheSize(500),
+)
+
+classifyAnnotator := imagorvision.NewAnnotator(
+	"classify",
+	imagorvision.NewClassifyModel(
+		imagorvision.WithClassifyPreprocess(imagorvision.PreprocessImageNet),
+		imagorvision.WithClassifyActivation(imagorvision.ActivationSoftmax),
+		imagorvision.WithClassifyLabelsFile("/models/imagenet_classes.txt"),
+		imagorvision.WithClassifyTopK(5),
+		imagorvision.WithClassifyScoreThreshold(0.05),
+	),
+	imagorvision.WithModelPath("/models/mobilenetv3.onnx"),
+	imagorvision.WithThreads(2),
+)
+```
+
+Wire annotators into `imagor.New` with `imagor.WithMetadataAnnotators(embedAnnotator, classifyAnnotator)` or into `vipsprocessor.NewProcessor` with `vipsprocessor.WithMetadataAnnotators(...)`.
+
+### Implement a custom ONNX `AnnotatorModel`
+
+Implement `imagorvision.AnnotatorModel` and pass it to `imagorvision.NewAnnotator`. Implement `imagorvision.ModelConfigurator` as well if your model inspects `SessionInfo` input and output shapes during `Startup`. `Annotator` handles session lifecycle, threading, pixel-buffer validation, and content-hashed caching, so your model stays pure Go with no cgo code. If your annotation value contains slices, maps, or pointers, implement `Clone() any` so cached values stay isolated from caller mutations.

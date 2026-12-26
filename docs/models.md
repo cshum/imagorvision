@@ -1,6 +1,6 @@
 # ONNX models guide
 
-`imagorvision` runs ONNX Runtime on CPU and supports embedded face detection plus external object detection models.
+`imagorvision` runs ONNX Runtime on CPU and supports embedded face detection plus external ONNX models for object detection, image embeddings, and image classification.
 
 ## Embedded YuNet face detector
 
@@ -53,8 +53,35 @@ docker run -p 8000:8000 \
   -vision-object-classes person,dog,cat
 ```
 
+## Image embedding models
+
+Pass `-vision-embed-model /path/to/model.onnx` to enable `filters:embed()` on `/meta` requests. The model must accept a single 4D NCHW float32 image input (`[1, 3, H, W]` or dynamic batch and spatial dimensions). Multi-input CLIP exports that bundle text and vision encoders in one file fail at startup. Export the vision encoder only.
+
+`imagorvision` selects a 1D `[D]` or 2D `[1, D]` float32 output tensor at startup by checking `image_embeds`, `image_features`, `pooler_output`, `embedding`, and `embeddings` in order, then falling back to the first compatible 1D or 2D output. Set `-vision-embed-output` to pick a specific output tensor by name.
+
+Vectors are L2-normalized to unit length by default. Pass `-vision-embed-disable-normalize` to return raw model outputs. `filters:embed()` accepts no URL arguments and returns HTTP `400` if arguments are provided.
+
+### Preprocessing presets
+
+Both `-vision-embed-preprocess` (default `clip`) and `-vision-classify-preprocess` (default `imagenet`) accept four presets:
+
+| Preset | Resize mode | RGB mean | RGB std | Typical models |
+|---|---|---|---|---|
+| `imagenet` | Center crop | `0.485, 0.456, 0.406` | `0.229, 0.224, 0.225` | ResNet, MobileNet, ConvNeXt, ViT, DINOv2 |
+| `clip` | Center crop | `0.48145466, 0.4578275, 0.40821073` | `0.26862954, 0.26130258, 0.27577711` | OpenAI CLIP, OpenCLIP |
+| `siglip` | Stretch | `0.5, 0.5, 0.5` | `0.5, 0.5, 0.5` | SigLIP, SigLIP 2, BiT |
+| `raw` | Stretch | `0, 0, 0` | `1, 1, 1` | Models that normalize internally |
+
+## Image classification models
+
+Pass `-vision-classify-model /path/to/model.onnx` to enable `filters:classify([top_k])` on `/meta` requests. Like embedding models, classifiers must accept a single 4D NCHW float32 image input and produce a 1D `[C]` or 2D `[1, C]` float32 output. At startup, `imagorvision` checks `logits`, `probabilities`, `probs`, `output`, and `output0` in order before falling back to the first compatible output. Set `-vision-classify-output` to pick a specific output tensor by name.
+
+- **Labels.** Pass `-vision-classify-labels /path/to/labels.txt` with one class name per line. Without a labels file, class indices format as `class_0`, `class_1`, and so on.
+- **Activation.** `-vision-classify-activation` defaults to `softmax` for single-label classifiers. Use `sigmoid` for multi-label models where classes are independent, or `none` when the ONNX graph already applies softmax or sigmoid.
+- **Top-K and threshold.** `-vision-classify-top-k` sets the default prediction count (default `5`, max `1000`). A URL can override it per request with `filters:classify(3)`. Values outside `1..1000` return HTTP `400`. `-vision-classify-score-threshold` filters predictions below the threshold in `[0, 1]`.
+
 ## Probe size, caching, and threading
 
-- **Probe size.** `imagor` downscales source images to `-vips-detector-probe-size` (default `400`) before calling detectors. Raise `-vips-detector-probe-size 640` when running `640x640` object detectors so small objects are not lost before inference.
-- **Caching.** Set `-vision-cache-size 500` (and optionally `-vision-cache-ttl 1h`) when the same source image paths are requested at multiple crop sizes. `draw_detections()`, `redact()`, and `redact_oval()` bypass the cache.
+- **Probe size.** `imagor` downscales source images to `-vips-detector-probe-size` (default `400`) before calling detectors. Raise `-vips-detector-probe-size 640` when running `640x640` object detectors so small objects are not lost before inference. Metadata annotators receive the processed `/meta` image pixels directly.
+- **Caching.** Set `-vision-cache-size 500` (and optionally `-vision-cache-ttl 1h`) to cache detector and annotator results. Detectors key on `imagePath`, and `draw_detections()`, `redact()`, and `redact_oval()` bypass the cache. Annotators key on a SHA-256 hash of the processed pixel buffer, image dimensions, and filter arguments, so different crops or `classify(k)` arguments never collide.
 - **Threading.** `-vision-threads` defaults to `1` per session so concurrent imagor requests do not oversubscribe CPU cores. Increase it only if request concurrency is low and you want lower single-request latency.

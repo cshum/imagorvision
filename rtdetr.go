@@ -300,11 +300,3 @@ func (m *ObjectModel) decodeRTDETRLogits(outputs []ort.Tensor) ([]imagor.Detecto
 	sortRegionsByScore(regions)
 	return regions, nil
 }
-
-func sigmoid(x float64) float64 {
-	if x >= 0 {
-		return 1.0 / (1.0 + math.Exp(-x))
-	}
-	e := math.Exp(x)
-	return e / (1.0 + e)
-}

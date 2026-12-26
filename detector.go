@@ -3,52 +3,32 @@ package imagorvision
 import (
 	"context"
 	"errors"
-	"fmt"
-	"math"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/cshum/imagor"
-	"github.com/cshum/imagorvision/ort"
-	"github.com/dgraph-io/ristretto/v2"
 	"go.uber.org/zap"
 )
 
-// ErrNotStarted is returned when Detect is called before Startup or after Shutdown.
-var ErrNotStarted = errors.New("imagorvision: detector not started")
+// ErrNotStarted is returned when Detect or Annotate is called before Startup or after Shutdown.
+var ErrNotStarted = errors.New("imagorvision: not started")
 
 // Detector implements imagor.Detector using an ONNX Runtime session and a Model
 // adapter for pre/post-processing.
 type Detector struct {
-	mu             sync.RWMutex
-	model          Model
-	modelPath      string
-	modelBytes     []byte
-	intraOpThreads int
-	cacheSize      int
-	cacheTTL       time.Duration
-	initErr        error
-	session        *ort.Session
-	cache          *ristretto.Cache[string, []imagor.DetectorRegion]
-	logger         *zap.Logger
-	debug          bool
+	runner sessionRunner[[]imagor.DetectorRegion]
+	model  Model
 }
 
 // NewDetector creates a Detector for model. The ONNX Runtime session is loaded
 // lazily during Startup.
 func NewDetector(model Model, opts ...Option) *Detector {
-	d := &Detector{
-		model:          model,
-		intraOpThreads: 1,
-		logger:         zap.NewNop(),
+	return &Detector{
+		runner: sessionRunner[[]imagor.DetectorRegion]{
+			sessionConfig: newSessionConfig(opts...),
+		},
+		model: model,
 	}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(d)
-		}
-	}
-	return d
 }
 
 // NewYuNetDetector creates a face Detector backed by the embedded YuNet model
@@ -74,116 +54,26 @@ func NewObjectDetector(modelPath string, opts ...Option) *Detector {
 // Startup initializes the ONNX Runtime session and optional result cache.
 // Calling Startup on an already started Detector is a no-op.
 func (d *Detector) Startup(_ context.Context) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	if d.session != nil {
-		return nil
-	}
-	if d.initErr != nil {
-		return d.initErr
-	}
-	if d.model == nil {
-		return errors.New("imagorvision: model is nil")
-	}
-
-	sessOpts := ort.SessionOptions{
-		IntraOpThreads: d.intraOpThreads,
-	}
-
-	var (
-		sess *ort.Session
-		err  error
-	)
-	switch {
-	case d.modelPath != "":
-		sess, err = ort.NewSessionFromFile(d.modelPath, sessOpts)
-	case len(d.modelBytes) > 0:
-		sess, err = ort.NewSessionFromBytes(d.modelBytes, sessOpts)
-	default:
-		if provider, ok := d.model.(defaultModelProvider); ok && len(provider.defaultModelBytes()) > 0 {
-			sess, err = ort.NewSessionFromBytes(provider.defaultModelBytes(), sessOpts)
-		} else {
-			return errors.New("imagorvision: neither model path nor model bytes configured")
-		}
-	}
-	if err != nil {
-		return err
-	}
-
-	if cfg, ok := d.model.(ModelConfigurator); ok {
-		info := SessionInfo{
-			InputNames:   sess.InputNames(),
-			InputShapes:  sess.InputShapes(),
-			OutputNames:  sess.OutputNames(),
-			OutputShapes: sess.OutputShapes(),
-		}
-		if err := cfg.Configure(info); err != nil {
-			_ = sess.Close()
-			return err
-		}
-	}
-
-	var cache *ristretto.Cache[string, []imagor.DetectorRegion]
-	if d.cacheSize > 0 {
-		if int64(d.cacheSize) > math.MaxInt64/10 {
-			_ = sess.Close()
-			return fmt.Errorf("imagorvision: cache size %d exceeds maximum", d.cacheSize)
-		}
-		cache, err = ristretto.NewCache(&ristretto.Config[string, []imagor.DetectorRegion]{
-			NumCounters:        int64(d.cacheSize) * 10,
-			MaxCost:            int64(d.cacheSize),
-			BufferItems:        64,
-			IgnoreInternalCost: true,
-		})
-		if err != nil {
-			_ = sess.Close()
-			return fmt.Errorf("imagorvision: init cache: %w", err)
-		}
-	}
-
-	d.session = sess
-	d.cache = cache
-	d.logger.Debug("vision detector initialized",
-		zap.String("model_path", d.modelPath),
-		zap.Int("intra_op_threads", d.intraOpThreads),
-	)
-	return nil
+	return d.runner.startup(d.model, nil, "vision detector initialized")
 }
 
 // Shutdown closes the ONNX Runtime session and result cache. It is safe to
 // call multiple times or before Startup.
 func (d *Detector) Shutdown(_ context.Context) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	if d.cache != nil {
-		d.cache.Close()
-		d.cache = nil
-	}
-	if d.session != nil {
-		err := d.session.Close()
-		d.session = nil
-		return err
-	}
-	return nil
+	return d.runner.shutdown()
 }
 
 // Detect implements imagor.Detector.
 func (d *Detector) Detect(ctx context.Context, imagePath string, blob *imagor.Blob) (regions []imagor.DetectorRegion, err error) {
-	if blob == nil {
-		return nil, nil
-	}
-	buf, width, height, bands, ok := blob.Memory()
-	expectedLen, valid := pixelBufferLen(width, height, bands)
-	if !ok || !valid || len(buf) < expectedLen || len(buf)%expectedLen != 0 {
+	frame0, width, height, bands, ok := extractMemoryFrame0(blob)
+	if !ok {
 		return nil, nil
 	}
 
-	if d.debug {
+	if d.runner.debug {
 		start := time.Now()
 		defer func() {
-			d.logger.Debug("vision detect",
+			d.runner.logger.Debug("vision detect",
 				zap.Int("width", width),
 				zap.Int("height", height),
 				zap.Int("regions", len(regions)),
@@ -193,23 +83,23 @@ func (d *Detector) Detect(ctx context.Context, imagePath string, blob *imagor.Bl
 		}()
 	}
 
-	d.mu.RLock()
-	defer d.mu.RUnlock()
+	d.runner.mu.RLock()
+	defer d.runner.mu.RUnlock()
 
-	if d.session == nil {
+	if d.runner.session == nil {
 		return nil, ErrNotStarted
 	}
-	if d.cache != nil && imagePath != "" {
-		if cached, hit := d.cache.Get(imagePath); hit {
+	if d.runner.cache != nil && imagePath != "" {
+		if cached, hit := d.runner.cache.Get(imagePath); hit {
 			return slices.Clone(cached), nil
 		}
 	}
 
-	inputs, meta, err := d.model.Prepare(buf[:expectedLen], width, height, bands)
+	inputs, meta, err := d.model.Prepare(frame0, width, height, bands)
 	if err != nil {
 		return nil, err
 	}
-	outputs, err := d.session.Run(ctx, inputs, d.model.OutputNames())
+	outputs, err := d.runner.session.Run(ctx, inputs, d.model.OutputNames())
 	if err != nil {
 		return nil, err
 	}
@@ -219,13 +109,8 @@ func (d *Detector) Detect(ctx context.Context, imagePath string, blob *imagor.Bl
 	}
 	regions = sanitizeRegions(raw)
 
-	if d.cache != nil && imagePath != "" {
-		stored := slices.Clone(regions)
-		if d.cacheTTL > 0 {
-			d.cache.SetWithTTL(imagePath, stored, 1, d.cacheTTL)
-		} else {
-			d.cache.Set(imagePath, stored, 1)
-		}
+	if d.runner.cache != nil && imagePath != "" {
+		d.runner.cacheSet(imagePath, slices.Clone(regions))
 	}
 	return regions, nil
 }

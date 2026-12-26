@@ -21,8 +21,9 @@ type SessionInfo struct {
 	OutputShapes [][]int64
 }
 
-// ModelConfigurator is an optional interface implemented by Models that inspect
-// session metadata or load auxiliary resources during Detector.Startup.
+// ModelConfigurator is an optional interface implemented by Models or
+// AnnotatorModels that inspect session metadata or load auxiliary resources
+// during Detector.Startup or Annotator.Startup.
 type ModelConfigurator interface {
 	Configure(info SessionInfo) error
 }
@@ -70,6 +71,60 @@ func isFinite(v float64) bool {
 	return !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
+func roundScore(score float64) float64 {
+	if !isFinite(score) {
+		return 0
+	}
+	if math.Abs(score) <= math.MaxFloat64/10000 {
+		return math.Round(score*10000) / 10000
+	}
+	return score
+}
+
+func sigmoid(x float64) float64 {
+	if x >= 0 {
+		return 1.0 / (1.0 + math.Exp(-x))
+	}
+	e := math.Exp(x)
+	return e / (1.0 + e)
+}
+
+func resolveSquareInputSize(prefix string, h, w int64, currentSize int, configured bool) (int, error) {
+	if h == 0 || w == 0 {
+		return 0, fmt.Errorf("%s: invalid zero spatial dimension in input shape %dx%d", prefix, w, h)
+	}
+	var staticDim int64
+	if h > 0 && w > 0 {
+		if h != w {
+			return 0, fmt.Errorf("%s: static non-square input shape %dx%d is not supported", prefix, w, h)
+		}
+		staticDim = w
+	} else if h > 0 || w > 0 {
+		staticDim = max(h, w)
+	}
+
+	size := currentSize
+	if staticDim > 0 {
+		if staticDim > int64(math.MaxInt) {
+			return 0, fmt.Errorf("%s: static input size %d overflows int", prefix, staticDim)
+		}
+		if _, ok := tensorBufferLen(int(staticDim), int(staticDim)); !ok {
+			return 0, fmt.Errorf("%s: static input shape %dx%d exceeds tensor allocation limits", prefix, staticDim, staticDim)
+		}
+		if configured {
+			if currentSize != int(staticDim) {
+				return 0, fmt.Errorf("%s: configured input size %d does not match model static input size %d", prefix, currentSize, staticDim)
+			}
+		} else {
+			size = int(staticDim)
+		}
+	}
+	if _, ok := tensorBufferLen(size, size); !ok {
+		return 0, fmt.Errorf("%s: input size %d exceeds tensor allocation limits", prefix, size)
+	}
+	return size, nil
+}
+
 func pixelBufferLen(width, height, bands int) (int, bool) {
 	if width <= 0 || height <= 0 || bands < 3 {
 		return 0, false
@@ -114,17 +169,12 @@ func normalizeRegion(left, top, right, bottom, score float64, name string) (imag
 	if right <= left || bottom <= top {
 		return imagor.DetectorRegion{}, false
 	}
-	if !isFinite(score) {
-		score = 0
-	} else if math.Abs(score) <= math.MaxFloat64/10000 {
-		score = math.Round(score*10000) / 10000
-	}
 	return imagor.DetectorRegion{
 		Left:   left,
 		Top:    top,
 		Right:  right,
 		Bottom: bottom,
-		Score:  score,
+		Score:  roundScore(score),
 		Name:   name,
 	}, true
 }
@@ -339,27 +389,12 @@ func (c *objectConfig) configureInputSize(prefix string, info SessionInfo) error
 	}
 	size := c.effectiveInputSize()
 	if shapeIdx >= 0 && shapeIdx < len(info.InputShapes) && len(info.InputShapes[shapeIdx]) == 4 {
-		h, w := info.InputShapes[shapeIdx][2], info.InputShapes[shapeIdx][3]
-		if h > 0 && w > 0 {
-			if h != w {
-				return fmt.Errorf("%s: static non-square input shape %dx%d is not supported", prefix, w, h)
-			}
-			if w > int64(math.MaxInt) {
-				return fmt.Errorf("%s: static input size %d overflows int", prefix, w)
-			}
-			if _, ok := tensorBufferLen(int(w), int(h)); !ok {
-				return fmt.Errorf("%s: static input shape %dx%d exceeds tensor allocation limits", prefix, w, h)
-			}
-			if c.inputSizeConfigured {
-				if c.inputSize != int(w) {
-					return fmt.Errorf("%s: configured input size %d does not match model static input size %d", prefix, c.inputSize, w)
-				}
-			} else {
-				size = int(w)
-			}
+		var err error
+		size, err = resolveSquareInputSize(prefix, info.InputShapes[shapeIdx][2], info.InputShapes[shapeIdx][3], size, c.inputSizeConfigured)
+		if err != nil {
+			return err
 		}
-	}
-	if _, ok := tensorBufferLen(size, size); !ok {
+	} else if _, ok := tensorBufferLen(size, size); !ok {
 		return fmt.Errorf("%s: input size %d exceeds tensor allocation limits", prefix, size)
 	}
 	c.inputSize = size

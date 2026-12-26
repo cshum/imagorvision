@@ -16,7 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func testVisionDetectors(t *testing.T, args ...string) []imagor.Detector {
+func testVisionProcessor(t *testing.T, args ...string) *vipsprocessor.Processor {
 	t.Helper()
 	hasConfig := false
 	for _, arg := range args {
@@ -31,8 +31,12 @@ func testVisionDetectors(t *testing.T, args ...string) []imagor.Detector {
 	}
 	srv := config.CreateServer(fullArgs, vipsconfig.WithVips, WithVision)
 	app := srv.App.(*imagor.Imagor)
-	proc := app.Processors[0].(*vipsprocessor.Processor)
-	return proc.Detectors
+	return app.Processors[0].(*vipsprocessor.Processor)
+}
+
+func testVisionDetectors(t *testing.T, args ...string) []imagor.Detector {
+	t.Helper()
+	return testVisionProcessor(t, args...).Detectors
 }
 
 func TestConfig(t *testing.T) {
@@ -48,6 +52,19 @@ func TestConfig(t *testing.T) {
 		"VISION_OBJECT_SCORE_THRESHOLD",
 		"VISION_OBJECT_IOU_THRESHOLD",
 		"VISION_OBJECT_CLASSES",
+		"VISION_EMBED_MODEL",
+		"VISION_EMBED_INPUT_SIZE",
+		"VISION_EMBED_PREPROCESS",
+		"VISION_EMBED_OUTPUT",
+		"VISION_EMBED_DISABLE_NORMALIZE",
+		"VISION_CLASSIFY_MODEL",
+		"VISION_CLASSIFY_LABELS",
+		"VISION_CLASSIFY_INPUT_SIZE",
+		"VISION_CLASSIFY_PREPROCESS",
+		"VISION_CLASSIFY_OUTPUT",
+		"VISION_CLASSIFY_ACTIVATION",
+		"VISION_CLASSIFY_TOP_K",
+		"VISION_CLASSIFY_SCORE_THRESHOLD",
 		"VISION_THREADS",
 		"VISION_CACHE_SIZE",
 		"VISION_CACHE_TTL",
@@ -61,11 +78,11 @@ func TestConfig(t *testing.T) {
 
 		d, ok := detectors[0].(*Detector)
 		require.True(t, ok)
-		assert.Equal(t, "", d.modelPath)
-		assert.Nil(t, d.modelBytes)
-		assert.Equal(t, 1, d.intraOpThreads)
-		assert.Equal(t, 0, d.cacheSize)
-		assert.Equal(t, time.Duration(0), d.cacheTTL)
+		assert.Equal(t, "", d.runner.modelPath)
+		assert.Nil(t, d.runner.modelBytes)
+		assert.Equal(t, 1, d.runner.intraOpThreads)
+		assert.Equal(t, 0, d.runner.cacheSize)
+		assert.Equal(t, time.Duration(0), d.runner.cacheTTL)
 
 		m, ok := d.model.(*YuNetModel)
 		require.True(t, ok)
@@ -82,8 +99,8 @@ func TestConfig(t *testing.T) {
 
 		d, ok := detectors[0].(*Detector)
 		require.True(t, ok)
-		assert.Equal(t, "/models/custom_yunet.onnx", d.modelPath)
-		assert.Nil(t, d.modelBytes)
+		assert.Equal(t, "/models/custom_yunet.onnx", d.runner.modelPath)
+		assert.Nil(t, d.runner.modelBytes)
 		_, ok = d.model.(*YuNetModel)
 		assert.True(t, ok)
 	})
@@ -94,13 +111,13 @@ func TestConfig(t *testing.T) {
 
 		faceDet, ok := detectors[0].(*Detector)
 		require.True(t, ok)
-		assert.Equal(t, "", faceDet.modelPath)
+		assert.Equal(t, "", faceDet.runner.modelPath)
 		_, ok = faceDet.model.(*YuNetModel)
 		assert.True(t, ok)
 
 		objDet, ok := detectors[1].(*Detector)
 		require.True(t, ok)
-		assert.Equal(t, "/models/dfine.onnx", objDet.modelPath)
+		assert.Equal(t, "/models/dfine.onnx", objDet.runner.modelPath)
 		_, ok = objDet.model.(*ObjectModel)
 		assert.True(t, ok)
 	})
@@ -211,21 +228,21 @@ func TestConfig(t *testing.T) {
 
 		faceDet, ok := detectors[0].(*Detector)
 		require.True(t, ok)
-		assert.Equal(t, "/models/custom_yunet.onnx", faceDet.modelPath)
-		assert.Nil(t, faceDet.modelBytes)
-		assert.Equal(t, 2, faceDet.intraOpThreads)
-		assert.Equal(t, 250, faceDet.cacheSize)
-		assert.Equal(t, 30*time.Minute, faceDet.cacheTTL)
+		assert.Equal(t, "/models/custom_yunet.onnx", faceDet.runner.modelPath)
+		assert.Nil(t, faceDet.runner.modelBytes)
+		assert.Equal(t, 2, faceDet.runner.intraOpThreads)
+		assert.Equal(t, 250, faceDet.runner.cacheSize)
+		assert.Equal(t, 30*time.Minute, faceDet.runner.cacheTTL)
 		faceModel := faceDet.model.(*YuNetModel)
 		assert.Equal(t, 0.75, faceModel.scoreThreshold)
 		assert.Equal(t, 0.25, faceModel.iouThreshold)
 
 		objDet, ok := detectors[1].(*Detector)
 		require.True(t, ok)
-		assert.Equal(t, "/models/dfine.onnx", objDet.modelPath)
-		assert.Equal(t, 2, objDet.intraOpThreads)
-		assert.Equal(t, 250, objDet.cacheSize)
-		assert.Equal(t, 30*time.Minute, objDet.cacheTTL)
+		assert.Equal(t, "/models/dfine.onnx", objDet.runner.modelPath)
+		assert.Equal(t, 2, objDet.runner.intraOpThreads)
+		assert.Equal(t, 250, objDet.runner.cacheSize)
+		assert.Equal(t, 30*time.Minute, objDet.runner.cacheTTL)
 		objModel, ok := objDet.model.(*ObjectModel)
 		require.True(t, ok)
 		assert.Equal(t, ObjectAuto, objModel.objectType)
@@ -311,5 +328,138 @@ func TestConfig(t *testing.T) {
 		assert.Contains(t, err.Error(), "yolox")
 		assert.Contains(t, err.Error(), "yolo12")
 		assert.Contains(t, err.Error(), "rtdetr")
+	})
+
+	t.Run("annotators disabled by default", func(t *testing.T) {
+		proc := testVisionProcessor(t)
+		assert.Len(t, proc.Detectors, 1)
+		assert.Empty(t, proc.Annotators)
+	})
+
+	t.Run("embed and classify annotators wired alongside detectors", func(t *testing.T) {
+		proc := testVisionProcessor(t,
+			"-vision-object-model", "/models/dfine.onnx",
+			"-vision-embed-model", "/models/clip_vision.onnx",
+			"-vision-embed-input-size", "384",
+			"-vision-embed-preprocess", "siglip",
+			"-vision-embed-output", "pooler_output",
+			"-vision-embed-disable-normalize",
+			"-vision-classify-model", "/models/mobilenet.onnx",
+			"-vision-classify-labels", "/models/imagenet.txt",
+			"-vision-classify-input-size", "256",
+			"-vision-classify-preprocess", "imagenet",
+			"-vision-classify-output", "probs",
+			"-vision-classify-activation", "sigmoid",
+			"-vision-classify-top-k", "10",
+			"-vision-classify-score-threshold", "0.2",
+			"-vision-threads", "3",
+			"-vision-cache-size", "128",
+			"-vision-cache-ttl", "15m",
+		)
+		require.Len(t, proc.Detectors, 2)
+		require.Len(t, proc.Annotators, 2)
+
+		embedAnn, ok := proc.Annotators[0].(*Annotator)
+		require.True(t, ok)
+		assert.Equal(t, "embed", embedAnn.Name())
+		assert.Equal(t, "/models/clip_vision.onnx", embedAnn.runner.modelPath)
+		assert.Equal(t, 3, embedAnn.runner.intraOpThreads)
+		assert.Equal(t, 128, embedAnn.runner.cacheSize)
+		assert.Equal(t, 15*time.Minute, embedAnn.runner.cacheTTL)
+		embedModel, ok := embedAnn.model.(*EmbedModel)
+		require.True(t, ok)
+		assert.Equal(t, 384, embedModel.inputSize)
+		assert.True(t, embedModel.inputSizeConfigured)
+		assert.Equal(t, PreprocessSigLIP, embedModel.preprocess)
+		assert.Equal(t, "pooler_output", embedModel.configuredOutputName)
+		assert.False(t, embedModel.normalize)
+
+		classifyAnn, ok := proc.Annotators[1].(*Annotator)
+		require.True(t, ok)
+		assert.Equal(t, "classify", classifyAnn.Name())
+		assert.Equal(t, "/models/mobilenet.onnx", classifyAnn.runner.modelPath)
+		assert.Equal(t, 3, classifyAnn.runner.intraOpThreads)
+		assert.Equal(t, 128, classifyAnn.runner.cacheSize)
+		assert.Equal(t, 15*time.Minute, classifyAnn.runner.cacheTTL)
+		classifyModel, ok := classifyAnn.model.(*ClassifyModel)
+		require.True(t, ok)
+		assert.Equal(t, "/models/imagenet.txt", classifyModel.labelsFile)
+		assert.Equal(t, 256, classifyModel.inputSize)
+		assert.True(t, classifyModel.inputSizeConfigured)
+		assert.Equal(t, PreprocessImageNet, classifyModel.preprocess)
+		assert.Equal(t, "probs", classifyModel.configuredOutputName)
+		assert.Equal(t, ActivationSigmoid, classifyModel.activation)
+		assert.Equal(t, 10, classifyModel.topK)
+		assert.True(t, classifyModel.scoreThresholdSet)
+		assert.Equal(t, 0.2, classifyModel.scoreThreshold)
+	})
+
+	t.Run("embed and classify env vars wired with defaults", func(t *testing.T) {
+		t.Setenv("VISION_EMBED_MODEL", "/models/embed.onnx")
+		t.Setenv("VISION_CLASSIFY_MODEL", "/models/classify.onnx")
+		t.Setenv("VISION_CLASSIFY_OUTPUT", "custom_logits")
+
+		proc := testVisionProcessor(t, "-vision-disable-face-detector")
+		assert.Empty(t, proc.Detectors)
+		require.Len(t, proc.Annotators, 2)
+
+		embedModel := proc.Annotators[0].(*Annotator).model.(*EmbedModel)
+		assert.Equal(t, PreprocessCLIP, embedModel.preprocess)
+		assert.True(t, embedModel.normalize)
+		assert.False(t, embedModel.inputSizeConfigured)
+
+		classifyModel := proc.Annotators[1].(*Annotator).model.(*ClassifyModel)
+		assert.Equal(t, PreprocessImageNet, classifyModel.preprocess)
+		assert.Equal(t, "custom_logits", classifyModel.configuredOutputName)
+		assert.Equal(t, ActivationSoftmax, classifyModel.activation)
+		assert.Equal(t, defaultClassifyTopK, classifyModel.topK)
+		assert.False(t, classifyModel.scoreThresholdSet)
+		assert.Equal(t, 0.0, classifyModel.scoreThreshold)
+	})
+
+	t.Run("invalid annotator enum flags fail fast at Startup before opening model file", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			args     []string
+			wantFlag string
+		}{
+			{
+				name: "invalid embed preprocess",
+				args: []string{
+					"-vision-disable-face-detector",
+					"-vision-embed-model", "/nonexistent/embed.onnx",
+					"-vision-embed-preprocess", "bogus",
+				},
+				wantFlag: "-vision-embed-preprocess",
+			},
+			{
+				name: "invalid classify preprocess",
+				args: []string{
+					"-vision-disable-face-detector",
+					"-vision-classify-model", "/nonexistent/classify.onnx",
+					"-vision-classify-preprocess", "bogus",
+				},
+				wantFlag: "-vision-classify-preprocess",
+			},
+			{
+				name: "invalid classify activation",
+				args: []string{
+					"-vision-disable-face-detector",
+					"-vision-classify-model", "/nonexistent/classify.onnx",
+					"-vision-classify-activation", "bogus",
+				},
+				wantFlag: "-vision-classify-activation",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				proc := testVisionProcessor(t, tc.args...)
+				require.Len(t, proc.Annotators, 1)
+				err := proc.Annotators[0].Startup(context.Background())
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantFlag)
+				assert.Contains(t, err.Error(), "bogus")
+			})
+		}
 	})
 }

@@ -140,8 +140,8 @@ func TestObjectModelAutoDetectionAndDefaults(t *testing.T) {
 
 	t.Run("NewObjectDetector wires ObjectModel and model path", func(t *testing.T) {
 		d := NewObjectDetector("/models/yolo11n.onnx", WithThreads(2))
-		assert.Equal(t, "/models/yolo11n.onnx", d.modelPath)
-		assert.Equal(t, 2, d.intraOpThreads)
+		assert.Equal(t, "/models/yolo11n.onnx", d.runner.modelPath)
+		assert.Equal(t, 2, d.runner.intraOpThreads)
 		assert.IsType(t, &ObjectModel{}, d.model)
 	})
 }

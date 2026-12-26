@@ -1,4 +1,5 @@
-// Package imagorvision adds ONNX Runtime face and object detection to imagor.
+// Package imagorvision adds ONNX Runtime face detection, object detection, and
+// metadata annotations (image embeddings and classification) to imagor.
 //
 // Usage in a custom server binary:
 //
@@ -23,9 +24,9 @@ var supportedObjectTypes = []string{
 	"auto", "rtdetr", "dfine", "yolox", "yolov8", "yolov9", "yolo11", "yolo12", "yolov5", "yolov10",
 }
 
-// WithVision is a config.Option that registers ONNX face and object detector
-// flags and wires enabled detectors into any imagor.DetectorAdder processor
-// (such as vipsprocessor.Processor).
+// WithVision is a config.Option that registers ONNX detector and metadata
+// annotator flags and wires enabled components into any imagor.DetectorAdder
+// and imagor.MetadataAnnotatorAdder processor (such as vipsprocessor.Processor).
 //
 // It must be listed after vipsconfig.WithVips in config.CreateServer so the
 // processor already exists in app.Processors when this option runs.
@@ -54,12 +55,40 @@ func WithVision(fs *flag.FlagSet, cb func() (*zap.Logger, bool)) imagor.Option {
 	objectClasses := fs.String("vision-object-classes", "",
 		"optional comma-separated class name allowlist for object detection")
 
+	embedModel := fs.String("vision-embed-model", "",
+		"path to a single-input ONNX image embedding model (enables filters:embed() on /meta)")
+	embedInputSize := fs.Int("vision-embed-input-size", 0,
+		"square input size in pixels for the embedding model (0 auto-detects from model or defaults to 224)")
+	embedPreprocess := fs.String("vision-embed-preprocess", "clip",
+		fmt.Sprintf("image preprocessing preset for embedding (%s)", strings.Join(supportedPreprocessPresets, ", ")))
+	embedOutput := fs.String("vision-embed-output", "",
+		"optional ONNX output tensor name for embedding (auto-selected when empty)")
+	embedDisableNormalize := fs.Bool("vision-embed-disable-normalize", false,
+		"disable L2 unit normalization on embedding vectors")
+
+	classifyModel := fs.String("vision-classify-model", "",
+		"path to a single-input ONNX image classification model (enables filters:classify() on /meta)")
+	classifyLabels := fs.String("vision-classify-labels", "",
+		"optional path to a newline-delimited class labels file for classification")
+	classifyInputSize := fs.Int("vision-classify-input-size", 0,
+		"square input size in pixels for the classification model (0 auto-detects from model or defaults to 224)")
+	classifyPreprocess := fs.String("vision-classify-preprocess", "imagenet",
+		fmt.Sprintf("image preprocessing preset for classification (%s)", strings.Join(supportedPreprocessPresets, ", ")))
+	classifyOutput := fs.String("vision-classify-output", "",
+		"optional ONNX output tensor name for classification (auto-selected when empty)")
+	classifyActivation := fs.String("vision-classify-activation", "softmax",
+		fmt.Sprintf("score activation for classification outputs (%s)", strings.Join(supportedClassifyActivations, ", ")))
+	classifyTopK := fs.Int("vision-classify-top-k", defaultClassifyTopK,
+		"default number of top classification predictions to return")
+	classifyScoreThreshold := fs.Float64("vision-classify-score-threshold", 0,
+		"minimum classification prediction score in [0, 1] (0 disables threshold filtering)")
+
 	threads := fs.Int("vision-threads", 1,
 		"ONNX Runtime intra-op thread count per session")
 	cacheSize := fs.Int("vision-cache-size", 0,
-		"detection result cache size in entries per detector (0 disables caching)")
+		"result cache size in entries per detector or annotator (0 disables caching)")
 	cacheTTL := fs.Duration("vision-cache-ttl", 0,
-		"detection result cache TTL (0 means no expiry)")
+		"result cache TTL (0 means no expiry)")
 
 	logger, isDebug := cb()
 
@@ -109,7 +138,62 @@ func WithVision(fs *flag.FlagSet, cb func() (*zap.Logger, bool)) imagor.Option {
 		detectors = append(detectors, NewDetector(NewObjectModel(objOpts...), opts...))
 	}
 
-	return imagor.WithDetectors(detectors...)
+	var annotators []imagor.MetadataAnnotator
+	if *embedModel != "" {
+		preset, err := parsePreprocessPreset("-vision-embed-preprocess", *embedPreprocess, PreprocessCLIP)
+		embedOpts := []EmbedOption{
+			WithEmbedPreprocess(preset),
+			WithEmbedNormalize(!*embedDisableNormalize),
+		}
+		if *embedInputSize > 0 {
+			embedOpts = append(embedOpts, WithEmbedInputSize(*embedInputSize))
+		}
+		if *embedOutput != "" {
+			embedOpts = append(embedOpts, WithEmbedOutputName(*embedOutput))
+		}
+		opts := append([]Option{WithModelPath(*embedModel)}, sharedOpts...)
+		if err != nil {
+			opts = append(opts, withInitError(err))
+		}
+		annotators = append(annotators, NewAnnotator("embed", NewEmbedModel(embedOpts...), opts...))
+	}
+
+	if *classifyModel != "" {
+		preset, presetErr := parsePreprocessPreset("-vision-classify-preprocess", *classifyPreprocess, PreprocessImageNet)
+		act, actErr := parseClassifyActivation(*classifyActivation)
+		classifyOpts := []ClassifyOption{
+			WithClassifyPreprocess(preset),
+			WithClassifyActivation(act),
+			WithClassifyTopK(*classifyTopK),
+		}
+		if *classifyScoreThreshold > 0 {
+			classifyOpts = append(classifyOpts, WithClassifyScoreThreshold(*classifyScoreThreshold))
+		}
+		if *classifyInputSize > 0 {
+			classifyOpts = append(classifyOpts, WithClassifyInputSize(*classifyInputSize))
+		}
+		if *classifyLabels != "" {
+			classifyOpts = append(classifyOpts, WithClassifyLabelsFile(*classifyLabels))
+		}
+		if *classifyOutput != "" {
+			classifyOpts = append(classifyOpts, WithClassifyOutputName(*classifyOutput))
+		}
+		opts := append([]Option{WithModelPath(*classifyModel)}, sharedOpts...)
+		if presetErr != nil {
+			opts = append(opts, withInitError(presetErr))
+		}
+		if actErr != nil {
+			opts = append(opts, withInitError(actErr))
+		}
+		annotators = append(annotators, NewAnnotator("classify", NewClassifyModel(classifyOpts...), opts...))
+	}
+
+	detOpt := imagor.WithDetectors(detectors...)
+	annOpt := imagor.WithMetadataAnnotators(annotators...)
+	return func(app *imagor.Imagor) {
+		detOpt(app)
+		annOpt(app)
+	}
 }
 
 func parseObjectType(raw string) (ObjectType, error) {
@@ -127,14 +211,45 @@ func parseObjectType(raw string) (ObjectType, error) {
 	case "yolov10":
 		return ObjectYOLOv10, nil
 	default:
-		return ObjectAuto, newInvalidObjectTypeError(raw)
+		return ObjectAuto, fmt.Errorf(
+			"imagorvision: unsupported -vision-object-type %q (supported: %s)",
+			raw,
+			strings.Join(supportedObjectTypes, ", "),
+		)
 	}
 }
 
-func newInvalidObjectTypeError(raw string) error {
-	return fmt.Errorf(
-		"imagorvision: unsupported -vision-object-type %q (supported: %s)",
+func parsePreprocessPreset(flagName, raw string, fallback PreprocessPreset) (PreprocessPreset, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return fallback, nil
+	}
+	for i, spec := range preprocessSpecs {
+		if spec.name == trimmed {
+			return PreprocessPreset(i), nil
+		}
+	}
+	return fallback, fmt.Errorf(
+		"imagorvision: unsupported %s %q (supported: %s)",
+		flagName,
 		raw,
-		strings.Join(supportedObjectTypes, ", "),
+		strings.Join(supportedPreprocessPresets, ", "),
 	)
+}
+
+func parseClassifyActivation(raw string) (ClassifyActivation, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "softmax":
+		return ActivationSoftmax, nil
+	case "sigmoid":
+		return ActivationSigmoid, nil
+	case "none":
+		return ActivationNone, nil
+	default:
+		return ActivationSoftmax, fmt.Errorf(
+			"imagorvision: unsupported -vision-classify-activation %q (supported: %s)",
+			raw,
+			strings.Join(supportedClassifyActivations, ", "),
+		)
+	}
 }
