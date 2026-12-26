@@ -1,140 +1,134 @@
 # imagorvision
 
-`imagorvision` is an ONNX Runtime detector plugin for [imagor](https://github.com/cshum/imagor). It runs CPU inference through the official ONNX Runtime C API and implements the imagor [`Detector`](https://github.com/cshum/imagor/blob/master/detector.go) interface.
+[![Test Status](https://github.com/cshum/imagorvision/workflows/test/badge.svg)](https://github.com/cshum/imagorvision/actions/workflows/test.yml)
+[![Docker Hub](https://img.shields.io/badge/docker-shumc/imagorvision-blue.svg)](https://hub.docker.com/r/shumc/imagorvision/)
 
-It includes an embedded YuNet face detector and object detection adapters for YOLO (`YOLOX`, `YOLOv8`, `YOLOv9`, `YOLO11`, `YOLO12`, `YOLOv5`, `YOLOv10`) as well as `RT-DETR` and `D-FINE`. Detected regions drive imagor smart cropping, `draw_detections()`, `redact()`, `redact_oval()`, and `/meta` responses.
+`imagorvision` adds ONNX Runtime face and object detection to [imagor](https://github.com/cshum/imagor). It ships with an embedded YuNet face detector for zero-config smart cropping and privacy redaction, and loads external ONNX object detection models (YOLOX, YOLOv8, YOLOv9, YOLO11, YOLO12, YOLOv5, YOLOv10, RT-DETR, and D-FINE).
+
+- **Face and object smart crop.** Detected faces or objects replace libvips attention heuristics as the smart crop anchor.
+- **Privacy redaction.** Blur, pixelate, or fill detected regions with `redact()` and `redact_oval()`.
+- **Bring your own ONNX model.** Mount any supported YOLO, RT-DETR, or D-FINE `.onnx` file without rebuilding the image.
+- **Metadata API.** Expose detected bounding boxes, scores, and class names through imagor `/meta`.
+- **Self-hosted.** Runs locally on CPU through ONNX Runtime with no third-party API calls.
+
+`imagorvision` implements the imagor [`Detector`](https://github.com/cshum/imagor/blob/master/detector.go) interface, so imagor loaders, storages, result storage, signing, resizing, and filters work unchanged.
 
 ## Quick start
 
-Run the Docker image with the embedded YuNet face detector enabled:
+Start the server with the embedded YuNet face detector enabled:
 
 ```bash
-docker run -p 8000:8000 ghcr.io/cshum/imagorvision -imagor-unsafe -vision-face-detector
+docker run -p 8000:8000 shumc/imagorvision -imagor-unsafe -vision-face-detector
 ```
 
-Request smart crops, redactions, or metadata once the server is running:
+Original image:
+
+```text
+https://raw.githubusercontent.com/cshum/imagorvision/main/testdata/people.jpg
+```
+
+Open these URLs after starting the server:
 
 ```text
 http://localhost:8000/unsafe/500x250/smart/https://raw.githubusercontent.com/cshum/imagorvision/main/testdata/people.jpg
 http://localhost:8000/unsafe/500x250/smart/filters:draw_detections()/https://raw.githubusercontent.com/cshum/imagorvision/main/testdata/people.jpg
 http://localhost:8000/unsafe/500x250/smart/filters:redact()/https://raw.githubusercontent.com/cshum/imagorvision/main/testdata/people.jpg
+http://localhost:8000/unsafe/500x250/smart/filters:redact(pixelate)/https://raw.githubusercontent.com/cshum/imagorvision/main/testdata/people.jpg
+http://localhost:8000/unsafe/500x250/smart/filters:redact(black)/https://raw.githubusercontent.com/cshum/imagorvision/main/testdata/people.jpg
 http://localhost:8000/unsafe/500x250/smart/filters:redact_oval()/https://raw.githubusercontent.com/cshum/imagorvision/main/testdata/people.jpg
-http://localhost:8000/unsafe/meta/smart/https://raw.githubusercontent.com/cshum/imagorvision/main/testdata/people.jpg
 ```
 
-### Build from source
+| Smart crop (`500x250/smart`) | Draw detections (`draw_detections()`) |
+|---|---|
+| ![smart crop](testdata/demo-smart-crop.jpg) | ![draw detections](testdata/demo-draw-detections.jpg) |
 
-Install `libvips` and `onnxruntime` with `pkg-config` metadata for `libonnxruntime` before building locally. On macOS with Homebrew:
+| Redact blur (`redact()`) | Redact pixelate (`redact(pixelate)`) |
+|---|---|
+| ![redact blur](testdata/demo-redact-blur.jpg) | ![redact pixelate](testdata/demo-redact-pixelate.jpg) |
 
-```bash
-brew install vips onnxruntime pkg-config
-make build
-./bin/imagorvision -imagor-unsafe -vision-face-detector
-```
+| Redact solid black (`redact(black)`) | Redact oval blur (`redact_oval()`) |
+|---|---|
+| ![redact black](testdata/demo-redact-black.jpg) | ![redact oval blur](testdata/demo-redact-oval.jpg) |
 
-## Embedded YuNet face detector
+## Object detection
 
-Pass `-vision-face-detector` to enable face detection using the embedded `models/face_detection_yunet_2023mar.onnx` model (227 KB). No external download is required.
-
-Pass `-vision-face-model /path/to/yunet.onnx` to enable face detection with a custom YuNet export. Tune sensitivity with `-vision-face-score-threshold` (default `0.6`) and `-vision-face-iou-threshold` (default `0.3`).
-
-## Object detection (YOLO, RT-DETR, D-FINE)
-
-Pass `-vision-object-model` with a path to an ONNX object detection model. By default (`-vision-object-type auto`), `ObjectModel` inspects the model's input and output tensors at startup and selects the matching adapter:
-
-- **YOLOX**: top-left BGR `[0, 255]` letterboxing with pad value `114`, multi-stride grid decoding (`[1, N, 5+C]`), and class-aware NMS.
-- **YOLOv8 / YOLOv9 / YOLO11 / YOLO12**: centered RGB `[0, 1]` letterboxing, anchor-free decoding (`[1, 4+C, N]` or transposed `[1, N, 4+C]`), and class-aware NMS.
-- **YOLOv5**: centered RGB `[0, 1]` letterboxing, multi-anchor decoding (`[1, N, 5+C]`), and class-aware NMS.
-- **YOLOv10**: centered RGB `[0, 1]` letterboxing and end-to-end NMS-free decoding (`[1, N, 6]`).
-- **RT-DETR / D-FINE**: supports both official PyTorch `export_onnx.py` outputs (`labels`, `boxes`, `scores` with optional `orig_target_sizes` input) and Hugging Face / Optimum outputs (`logits`, `pred_boxes` with `pixel_values` input).
-
-Pass `-vision-object-type` to force a specific architecture (`auto`, `rtdetr`, `dfine`, `yolox`, `yolov8`, `yolov9`, `yolo11`, `yolo12`, `yolov5`, `yolov10`). Note: YOLOX models exported with dynamic output shapes must set `-vision-object-type yolox` (or `WithObjectType(ObjectYOLOX)`) so YOLOX top-left BGR `[0, 255]` preprocessing is selected before inference.
+Mount a directory containing any supported ONNX object model (YOLOX, YOLOv8, YOLOv9, YOLO11, YOLO12, YOLOv5, YOLOv10, RT-DETR, or D-FINE) and pass `-vision-object-model`. `imagorvision` detects the model architecture, input size, and default score threshold automatically:
 
 ```bash
 docker run -p 8000:8000 \
   -v /path/to/models:/models:ro \
-  ghcr.io/cshum/imagorvision \
+  shumc/imagorvision \
   -imagor-unsafe \
-  -vision-object-model /models/yolo11n.onnx \
-  -vision-object-score-threshold 0.25 \
-  -vision-object-iou-threshold 0.45 \
-  -vision-object-classes person,dog,cat
+  -vips-detector-probe-size 640 \
+  -vision-face-detector \
+  -vision-object-model /models/yolo11n.onnx
 ```
 
-By default, class IDs map to the 80 COCO labels. Pass `-vision-object-labels /models/labels.txt` with one class name per line to override the label table. You can enable `-vision-face-detector` and `-vision-object-model` at the same time; imagor runs all registered detectors and merges their regions.
+Combining `-vision-face-detector` and `-vision-object-model` merges face and object regions with distinct colors per class in `draw_detections()`:
 
-## Configuration
+| Face and object detections (`500x738/filters:draw_detections()`) |
+|---|
+| ![face and object detections](testdata/demo-objects.jpg) |
 
-Flags specific to `imagorvision` and their environment variable equivalents are listed below. See the [imagor configuration](https://github.com/cshum/imagor#configuration) documentation for shared server and libvips flags, including `-vips-detector-probe-size`.
+See the [ONNX models guide](docs/models.md) for model formats, custom label files, class filtering, and threshold tuning.
 
-| Flag | Env var | Default | Description |
-|---|---|---|---|
-| `-vision-face-detector` | `VISION_FACE_DETECTOR` | `false` | Enable ONNX YuNet face detection. |
-| `-vision-face-model` | `VISION_FACE_MODEL` | `""` | Custom YuNet ONNX file path. Setting this enables face detection; empty uses the embedded model when `-vision-face-detector` is set. |
-| `-vision-face-score-threshold` | `VISION_FACE_SCORE_THRESHOLD` | `0.6` | Minimum face confidence score in `[0, 1]`. |
-| `-vision-face-iou-threshold` | `VISION_FACE_IOU_THRESHOLD` | `0.3` | IoU threshold for face non-maximum suppression. |
-| `-vision-object-model` | `VISION_OBJECT_MODEL` | `""` | Path to an ONNX object detection model (YOLO, RT-DETR, or D-FINE). |
-| `-vision-object-type` | `VISION_OBJECT_TYPE` | `"auto"` | Object detection model type (`auto`, `rtdetr`, `dfine`, `yolox`, `yolov8`, `yolov9`, `yolo11`, `yolo12`, `yolov5`, `yolov10`). |
-| `-vision-object-labels` | `VISION_OBJECT_LABELS` | `""` | Path to a newline-delimited class labels file (defaults to COCO-80). |
-| `-vision-object-input-size` | `VISION_OBJECT_INPUT_SIZE` | `0` | Square input dimension in pixels (`0` auto-detects static model shape or defaults to `640`). |
-| `-vision-object-score-threshold` | `VISION_OBJECT_SCORE_THRESHOLD` | `-1` | Minimum object confidence score in `[0, 1]` (`-1` auto-selects `0.5` for RT-DETR/D-FINE, `0.25` for YOLO). |
-| `-vision-object-iou-threshold` | `VISION_OBJECT_IOU_THRESHOLD` | `0.45` | IoU threshold for YOLO object non-maximum suppression in `[0, 1]`. |
-| `-vision-object-classes` | `VISION_OBJECT_CLASSES` | `""` | Comma-separated class allowlist (case-insensitive). |
-| `-vision-threads` | `VISION_THREADS` | `1` | ONNX Runtime intra-op thread count per session. |
-| `-vision-cache-size` | `VISION_CACHE_SIZE` | `0` | Per-detector result cache capacity in entries. `0` disables caching. |
-| `-vision-cache-ttl` | `VISION_CACHE_TTL` | `0` | Result cache TTL. `0` keeps entries until evicted by capacity. |
+## Filters
 
-## Go library usage
+`imagorvision` drives imagor's built-in detection filters. See the [imagor filters reference](https://github.com/cshum/imagor#filters) for all image filters.
 
-Wire `WithVision` after `vipsconfig.WithVips` when building a custom imagor server binary:
+- `draw_detections()` draws color-coded bounding boxes for all detected regions. Each class name hashes to a consistent color.
+- `redact([mode[, strength]])` obscures all detected regions. `mode` accepts `blur` (default, sigma 15), `pixelate` (block size 10), or any color name or hex value such as `black`, `white`, or `ff0000`.
+- `redact_oval([mode[, strength]])` applies an elliptical mask with the same modes and defaults as `redact()`.
 
-```go
-package main
+## Metadata
 
-import (
-	"os"
+Prepend `/meta` to inspect detected regions as JSON in output-image pixel coordinates. Detection runs only when the URL requests `smart`, `draw_detections()`, or `redact()`:
 
-	"github.com/cshum/imagor/config"
-	"github.com/cshum/imagor/config/vipsconfig"
-	"github.com/cshum/imagorvision"
-)
+```text
+http://localhost:8000/unsafe/meta/smart/https://raw.githubusercontent.com/cshum/imagorvision/main/testdata/people.jpg
+```
 
-func main() {
-	server := config.CreateServer(
-		os.Args[1:],
-		vipsconfig.WithVips,
-		imagorvision.WithVision,
-	)
-	if server != nil {
-		server.Run()
-	}
+```json
+{
+  "format": "jpeg",
+  "content_type": "image/jpeg",
+  "width": 2000,
+  "height": 2950,
+  "detected_regions": [
+    { "left": 1227, "top": 704, "right": 1367, "bottom": 894, "score": 0.932, "name": "face" },
+    { "left": 667, "top": 645, "right": 815, "bottom": 831, "score": 0.9118, "name": "face" },
+    { "left": 1127, "top": 639, "right": 1685, "bottom": 2513, "score": 0.896, "name": "person" },
+    { "left": 272, "top": 574, "right": 1018, "bottom": 2728, "score": 0.8711, "name": "person" }
+  ]
 }
 ```
 
-Or construct detectors programmatically and pass them to `vipsprocessor.WithDetector`:
+## Configuration
 
-```go
-faceDetector := imagorvision.NewDetector(
-	imagorvision.NewYuNetModel(
-		imagorvision.WithYuNetScoreThreshold(0.6),
-	),
-	imagorvision.WithThreads(2),
-	imagorvision.WithCacheSize(500),
-)
+Flags specific to `imagorvision` and their environment variables are listed below. See the [imagor configuration reference](https://github.com/cshum/imagor#configuration) for shared server and libvips flags, including `-vips-detector-probe-size` (default `400`).
 
-objectDetector := imagorvision.NewDetector(
-	imagorvision.NewObjectModel(
-		imagorvision.WithObjectScoreThreshold(0.25),
-		imagorvision.WithObjectClasses("person", "car"),
-	),
-	imagorvision.WithModelPath("/models/yolo11n.onnx"),
-)
-```
+| Flag | Env var | Default | Description |
+|---|---|---|---|
+| `-vision-face-detector` | `VISION_FACE_DETECTOR` | `false` | Enable embedded YuNet face detection. |
+| `-vision-face-model` | `VISION_FACE_MODEL` | `""` | Custom YuNet ONNX file path. Setting this enables face detection. |
+| `-vision-face-score-threshold` | `VISION_FACE_SCORE_THRESHOLD` | `0.6` | Minimum face confidence score in `[0, 1]`. |
+| `-vision-face-iou-threshold` | `VISION_FACE_IOU_THRESHOLD` | `0.3` | Face NMS IoU threshold in `[0, 1]`. |
+| `-vision-object-model` | `VISION_OBJECT_MODEL` | `""` | Path to an ONNX object detection model. |
+| `-vision-object-type` | `VISION_OBJECT_TYPE` | `auto` | Architecture (`auto`, `rtdetr`, `dfine`, `yolox`, `yolov8`, `yolov9`, `yolo11`, `yolo12`, `yolov5`, `yolov10`). |
+| `-vision-object-labels` | `VISION_OBJECT_LABELS` | `""` | Path to a newline-delimited class labels file (defaults to COCO-80). |
+| `-vision-object-input-size` | `VISION_OBJECT_INPUT_SIZE` | `0` | Square input size in pixels (`0` auto-detects static shape or defaults to `640`). |
+| `-vision-object-score-threshold` | `VISION_OBJECT_SCORE_THRESHOLD` | `-1` | Minimum object confidence score in `[0, 1]` (`-1` uses `0.5` for RT-DETR and D-FINE, `0.25` for YOLO). |
+| `-vision-object-iou-threshold` | `VISION_OBJECT_IOU_THRESHOLD` | `0.45` | YOLO NMS IoU threshold in `[0, 1]`. |
+| `-vision-object-classes` | `VISION_OBJECT_CLASSES` | `""` | Comma-separated class name allowlist (case-insensitive). |
+| `-vision-threads` | `VISION_THREADS` | `1` | ONNX Runtime intra-op threads per session. |
+| `-vision-cache-size` | `VISION_CACHE_SIZE` | `0` | Per-detector result cache capacity in entries (`0` disables caching). |
+| `-vision-cache-ttl` | `VISION_CACHE_TTL` | `0` | Result cache TTL (`0` keeps entries until evicted by capacity). |
 
-For default model settings, use the convenience constructors `imagorvision.NewYuNetDetector(...)` and `imagorvision.NewObjectDetector(modelPath, ...)`. `ObjectModel` auto-detects between RT-DETR/D-FINE and YOLO variants at startup unless `WithObjectType(...)` is set.
+## Guides
 
-Implement the `imagorvision.Model` interface (and optionally `imagorvision.ModelConfigurator`) and pass it to `imagorvision.NewDetector` to integrate custom ONNX detection architectures without writing cgo code.
+- [ONNX models guide](docs/models.md): supported architectures, custom labels, class filtering, and probe sizing.
+- [Build from source and Go library guide](docs/development.md): local builds, Go API usage, custom `Model` implementations, and tests.
 
-## Model license
+## License
 
-The embedded face detection model at `models/face_detection_yunet_2023mar.onnx` comes from [opencv/opencv_zoo](https://github.com/opencv/opencv_zoo) and is distributed under the MIT License.
+`imagorvision` is licensed under the [MIT License](LICENSE). The embedded `models/face_detection_yunet_2023mar.onnx` face model comes from [opencv/opencv_zoo](https://github.com/opencv/opencv_zoo) under the MIT License.
