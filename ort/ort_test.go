@@ -203,4 +203,55 @@ func TestSessionRunValidationAndCancellation(t *testing.T) {
 		_, err := sess.Run(context.Background(), []Tensor{input}, []string{""})
 		assert.Error(t, err)
 	})
+
+	t.Run("cancelable context completes cleanly", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		input := Tensor{
+			Name:    "input",
+			Shape:   []int64{1, 3, 640, 640},
+			Float32: make([]float32, 1*3*640*640),
+		}
+		outs, err := sess.Run(ctx, []Tensor{input}, []string{"cls_8"})
+		require.NoError(t, err)
+		require.Len(t, outs, 1)
+		assert.Len(t, outs[0].Float32, 6400)
+	})
+
+	t.Run("int64 tensor validation and shape element counts", func(t *testing.T) {
+		et, ec, err := validateInputTensor(Tensor{
+			Name:  "orig_target_sizes",
+			Shape: []int64{1, 2},
+			Int64: []int64{640, 480},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 2, ec)
+		assert.NotZero(t, et)
+
+		_, _, err = validateInputTensor(Tensor{
+			Name:  "orig_target_sizes",
+			Shape: []int64{1, 2},
+			Int64: []int64{640},
+		})
+		assert.Error(t, err)
+
+		zeroCount, err := shapeElementCount([]int64{1, 0, 4})
+		require.NoError(t, err)
+		assert.Equal(t, 0, zeroCount)
+
+		_, zeroEC, err := validateInputTensor(Tensor{
+			Name:  "empty_int64",
+			Shape: []int64{1, 0},
+			Int64: []int64{},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 0, zeroEC)
+	})
+}
+
+func TestClampThreadCount(t *testing.T) {
+	assert.Equal(t, 1, int(clampThreadCount(-5)))
+	assert.Equal(t, 1, int(clampThreadCount(0)))
+	assert.Equal(t, 4, int(clampThreadCount(4)))
+	assert.Equal(t, math.MaxInt32, int(clampThreadCount(math.MaxInt)))
 }
