@@ -30,14 +30,14 @@ var supportedObjectTypes = []string{
 // It must be listed after vipsconfig.WithVips in config.CreateServer so the
 // processor already exists in app.Processors when this option runs.
 func WithVision(fs *flag.FlagSet, cb func() (*zap.Logger, bool)) imagor.Option {
-	faceDetector := fs.Bool("vision-face-detector", true,
-		"enable ONNX YuNet face detection (use -vision-face-detector=false to disable)")
+	disableFaceDetector := fs.Bool("vision-disable-face-detector", false,
+		"disable ONNX YuNet face detection")
 	faceModel := fs.String("vision-face-model", "",
-		"optional path to a custom YuNet ONNX model file (defaults to embedded YuNet when face detection is enabled)")
+		"optional path to a custom YuNet ONNX model file (defaults to embedded YuNet unless face detection is disabled)")
 	faceScoreThreshold := fs.Float64("vision-face-score-threshold", 0.6,
 		"minimum face detection confidence score in [0, 1]")
 	faceIoUThreshold := fs.Float64("vision-face-iou-threshold", 0.3,
-		"intersection-over-union threshold for face NMS")
+		"intersection-over-union threshold for face NMS in [0, 1]")
 
 	objectModel := fs.String("vision-object-model", "",
 		"path to an ONNX object detection model (RT-DETR, D-FINE, YOLOX, YOLOv8/YOLOv9/YOLO11/YOLO12, YOLOv5, or YOLOv10)")
@@ -72,7 +72,7 @@ func WithVision(fs *flag.FlagSet, cb func() (*zap.Logger, bool)) imagor.Option {
 	}
 
 	var detectors []imagor.Detector
-	if *faceDetector {
+	if !*disableFaceDetector {
 		faceModelCfg := NewYuNetModel(
 			WithYuNetScoreThreshold(*faceScoreThreshold),
 			WithYuNetIoUThreshold(*faceIoUThreshold),

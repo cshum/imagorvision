@@ -4,7 +4,7 @@ Use this guide to build `imagorvision` locally, embed detectors in a custom Go s
 
 ## Build from source
 
-`imagorvision` requires `cgo`, `libvips`, and `libonnxruntime` with `pkg-config` metadata for `libonnxruntime`.
+`imagorvision` requires `cgo`, `libvips`, and `libonnxruntime` with `pkg-config` metadata.
 
 ### macOS (Homebrew)
 
@@ -16,7 +16,7 @@ make build
 
 ### Linux (Docker)
 
-The multi-stage [Dockerfile](../Dockerfile) builds on `ghcr.io/cshum/imagor-base`, downloads the verified ONNX Runtime `1.32.0` archive for `amd64` or `arm64`, writes `libonnxruntime.pc`, compiles `imagorvision`, and copies `libonnxruntime.so*` into the runtime image:
+The multi-stage [Dockerfile](../Dockerfile) builds on `ghcr.io/cshum/imagor-base` and downloads the SHA-256-verified ONNX Runtime `1.32.0` archive for `amd64` or `arm64`. It writes `libonnxruntime.pc`, compiles `imagorvision`, and copies `libonnxruntime.so*` into the runtime image:
 
 ```bash
 make docker-dev-build
@@ -43,7 +43,7 @@ docker run --rm imagorvision-test go test -race -v ./...
 
 ### Wire into `config.CreateServer`
 
-Place `imagorvision.WithVision` after `vipsconfig.WithVips` so the `vipsprocessor.Processor` already exists when detectors are attached:
+Place `imagorvision.WithVision` after `vipsconfig.WithVips` so the `vipsprocessor.Processor` already exists when it attaches detectors:
 
 ```go
 package main
@@ -68,7 +68,7 @@ func main() {
 }
 ```
 
-### Construct detectors programmatically
+### Construct detectors in Go
 
 Use `NewYuNetDetector` and `NewObjectDetector` for default model settings:
 
@@ -107,4 +107,4 @@ objectDetector := imagorvision.NewDetector(
 
 ### Implement a custom ONNX `Model`
 
-Implement `imagorvision.Model` (and optionally `imagorvision.ModelConfigurator` to inspect `SessionInfo` input and output shapes at startup) and pass it to `imagorvision.NewDetector`. `Detector` owns session lifecycle, threading, caching, and region bounds validation so your model stays pure Go with no cgo code.
+Implement `imagorvision.Model` and pass it to `imagorvision.NewDetector`. Implement `imagorvision.ModelConfigurator` as well if your model needs to inspect `SessionInfo` input and output shapes at startup. `Detector` manages session lifecycle, threading, caching, and region bounds validation, so your model stays pure Go with no cgo code.

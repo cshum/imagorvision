@@ -37,7 +37,7 @@ func testVisionDetectors(t *testing.T, args ...string) []imagor.Detector {
 
 func TestConfig(t *testing.T) {
 	for _, key := range []string{
-		"VISION_FACE_DETECTOR",
+		"VISION_DISABLE_FACE_DETECTOR",
 		"VISION_FACE_MODEL",
 		"VISION_FACE_SCORE_THRESHOLD",
 		"VISION_FACE_IOU_THRESHOLD",
@@ -114,50 +114,54 @@ func TestConfig(t *testing.T) {
 			wantFace   bool
 		}{
 			{
-				name: "CLI -vision-face-detector=false disables face detection",
-				args: []string{"-vision-face-detector=false"},
+				name: "CLI bare -vision-disable-face-detector disables face detection",
+				args: []string{"-vision-disable-face-detector"},
 			},
 			{
-				name: "CLI -vision-face-detector=0 disables face detection",
-				args: []string{"-vision-face-detector=0"},
+				name: "CLI -vision-disable-face-detector=true disables face detection",
+				args: []string{"-vision-disable-face-detector=true"},
 			},
 			{
-				name: "CLI -vision-face-detector=false ignores -vision-face-model",
-				args: []string{"-vision-face-detector=false", "-vision-face-model", "/models/custom.onnx"},
+				name: "CLI -vision-disable-face-detector=1 disables face detection",
+				args: []string{"-vision-disable-face-detector=1"},
 			},
 			{
-				name: "env VISION_FACE_DETECTOR=false disables face detection",
-				env:  "false",
+				name: "CLI -vision-disable-face-detector ignores -vision-face-model",
+				args: []string{"-vision-disable-face-detector", "-vision-face-model", "/models/custom.onnx"},
 			},
 			{
-				name: "env VISION_FACE_DETECTOR=0 disables face detection",
-				env:  "0",
+				name: "env VISION_DISABLE_FACE_DETECTOR=1 disables face detection",
+				env:  "1",
 			},
 			{
-				name:     "CLI -vision-face-detector=true overrides env VISION_FACE_DETECTOR=false",
-				args:     []string{"-vision-face-detector=true"},
-				env:      "false",
-				wantFace: true,
-			},
-			{
-				name:     "bare CLI -vision-face-detector overrides env VISION_FACE_DETECTOR=false",
-				args:     []string{"-vision-face-detector"},
-				env:      "false",
-				wantFace: true,
-			},
-			{
-				name: "CLI -vision-face-detector=false overrides env VISION_FACE_DETECTOR=true",
-				args: []string{"-vision-face-detector=false"},
+				name: "env VISION_DISABLE_FACE_DETECTOR=true disables face detection",
 				env:  "true",
 			},
 			{
-				name:       ".env false disables face detection",
-				configFile: "VISION_FACE_DETECTOR=false\n",
+				name:     "CLI -vision-disable-face-detector=false overrides env VISION_DISABLE_FACE_DETECTOR=1",
+				args:     []string{"-vision-disable-face-detector=false"},
+				env:      "1",
+				wantFace: true,
 			},
 			{
-				name:       "env true overrides .env false",
-				configFile: "VISION_FACE_DETECTOR=false\n",
-				env:        "true",
+				name: "CLI -vision-disable-face-detector overrides env VISION_DISABLE_FACE_DETECTOR=0",
+				args: []string{"-vision-disable-face-detector"},
+				env:  "0",
+			},
+			{
+				name:       ".env VISION_DISABLE_FACE_DETECTOR=1 disables face detection",
+				configFile: "VISION_DISABLE_FACE_DETECTOR=1\n",
+			},
+			{
+				name:       "env VISION_DISABLE_FACE_DETECTOR=0 overrides .env VISION_DISABLE_FACE_DETECTOR=1",
+				configFile: "VISION_DISABLE_FACE_DETECTOR=1\n",
+				env:        "0",
+				wantFace:   true,
+			},
+			{
+				name:       "CLI -vision-disable-face-detector=false overrides .env VISION_DISABLE_FACE_DETECTOR=1",
+				args:       []string{"-vision-disable-face-detector=false"},
+				configFile: "VISION_DISABLE_FACE_DETECTOR=1\n",
 				wantFace:   true,
 			},
 		}
@@ -165,7 +169,7 @@ func TestConfig(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				if tc.env != "" {
-					t.Setenv("VISION_FACE_DETECTOR", tc.env)
+					t.Setenv("VISION_DISABLE_FACE_DETECTOR", tc.env)
 				}
 				args := append([]string(nil), tc.args...)
 				if tc.configFile != "" {
@@ -190,7 +194,6 @@ func TestConfig(t *testing.T) {
 
 	t.Run("face and object flags wired", func(t *testing.T) {
 		detectors := testVisionDetectors(t,
-			"-vision-face-detector",
 			"-vision-face-model", "/models/custom_yunet.onnx",
 			"-vision-face-score-threshold", "0.75",
 			"-vision-face-iou-threshold", "0.25",
@@ -239,7 +242,7 @@ func TestConfig(t *testing.T) {
 
 	t.Run("object model defaults auto-select input size and per-architecture score threshold", func(t *testing.T) {
 		detectors := testVisionDetectors(t,
-			"-vision-face-detector=false",
+			"-vision-disable-face-detector",
 			"-vision-object-model", "/models/dfine.onnx",
 		)
 		require.Len(t, detectors, 1)
@@ -280,7 +283,7 @@ func TestConfig(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.flagVal, func(t *testing.T) {
 				detectors := testVisionDetectors(t,
-					"-vision-face-detector=false",
+					"-vision-disable-face-detector",
 					"-vision-object-model", "/models/model.onnx",
 					"-vision-object-type", tc.flagVal,
 				)
@@ -295,7 +298,7 @@ func TestConfig(t *testing.T) {
 
 	t.Run("unknown object type fails fast at Startup before opening model file", func(t *testing.T) {
 		detectors := testVisionDetectors(t,
-			"-vision-face-detector=false",
+			"-vision-disable-face-detector",
 			"-vision-object-model", "/nonexistent/does-not-exist.onnx",
 			"-vision-object-type", "bogus",
 		)

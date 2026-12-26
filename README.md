@@ -3,13 +3,13 @@
 [![Test Status](https://github.com/cshum/imagorvision/workflows/test/badge.svg)](https://github.com/cshum/imagorvision/actions/workflows/test.yml)
 [![Docker Hub](https://img.shields.io/badge/docker-shumc/imagorvision-blue.svg)](https://hub.docker.com/r/shumc/imagorvision/)
 
-`imagorvision` adds ONNX Runtime face and object detection to [imagor](https://github.com/cshum/imagor). It ships with an embedded YuNet face detector for zero-config smart cropping and privacy redaction, and loads external ONNX object detection models (YOLOX, YOLOv8, YOLOv9, YOLO11, YOLO12, YOLOv5, YOLOv10, RT-DETR, and D-FINE).
+`imagorvision` adds ONNX Runtime face and object detection to [imagor](https://github.com/cshum/imagor). It includes an embedded YuNet face detector for smart cropping and privacy redaction. It also loads external ONNX object detection models (YOLOX, YOLOv8, YOLOv9, YOLO11, YOLO12, YOLOv5, YOLOv10, RT-DETR, and D-FINE).
 
-- **Face and object smart crop.** Detected faces or objects replace libvips attention heuristics as the smart crop anchor.
+- **Face and object smart crop.** Detected faces and objects replace libvips attention heuristics as the smart crop anchor.
 - **Privacy redaction.** Blur, pixelate, or fill detected regions with `redact()` and `redact_oval()`.
 - **Bring your own ONNX model.** Mount any supported YOLO, RT-DETR, or D-FINE `.onnx` file without rebuilding the image.
-- **Metadata API.** Expose detected bounding boxes, scores, and class names through imagor `/meta`.
-- **Self-hosted.** Runs locally on CPU through ONNX Runtime with no third-party API calls.
+- **Metadata API.** Inspect detected bounding boxes, scores, and class names through imagor `/meta`.
+- **Self-hosted.** Inference runs locally on CPU through ONNX Runtime with no third-party API calls.
 
 `imagorvision` implements the imagor [`Detector`](https://github.com/cshum/imagor/blob/master/detector.go) interface, so imagor loaders, storages, result storage, signing, resizing, and filters work unchanged.
 
@@ -63,7 +63,7 @@ docker run -p 8000:8000 \
   -vision-object-model /models/yolo11n.onnx
 ```
 
-Face and object regions merge with distinct colors per class in `draw_detections()`. To run object detection without face detection, pass `-vision-face-detector=false` or set `VISION_FACE_DETECTOR=false`.
+Face and object regions merge with distinct colors per class in `draw_detections()`. To run object detection without face detection, pass `-vision-disable-face-detector` or set `VISION_DISABLE_FACE_DETECTOR=1`.
 
 | Face and object detections (`500x738/filters:draw_detections()`) |
 |---|
@@ -73,11 +73,13 @@ See the [ONNX models guide](docs/models.md) for model formats, custom label file
 
 ## Filters
 
-`imagorvision` drives imagor's built-in detection filters. See the [imagor filters reference](https://github.com/cshum/imagor#filters) for all image filters.
+`imagorvision` drives the built-in imagor detection filters. See the [imagor filters reference](https://github.com/cshum/imagor#filters) for all image filters.
 
 - `draw_detections()` draws color-coded bounding boxes for all detected regions. Each class name hashes to a consistent color.
-- `redact([mode[, strength]])` obscures all detected regions. `mode` accepts `blur` (default, sigma 15), `pixelate` (block size 10), or any color name or hex value such as `black`, `white`, or `ff0000`.
+- `redact([mode[, strength]])` obscures all regions returned by active detectors. `mode` accepts `blur` (default, sigma `15`), `pixelate` (block size `10`), or any color name or hex value such as `black`, `white`, or `ff0000`.
 - `redact_oval([mode[, strength]])` applies an elliptical mask with the same modes and defaults as `redact()`.
+
+When `-vision-object-model` is set, `redact()` and `redact_oval()` obscure both faces and objects. Pass `-vision-disable-face-detector` for object-only redaction.
 
 ## Metadata
 
@@ -104,12 +106,12 @@ http://localhost:8000/unsafe/meta/smart/https://raw.githubusercontent.com/cshum/
 
 ## Configuration
 
-Flags specific to `imagorvision` and their environment variables are listed below. See the [imagor configuration reference](https://github.com/cshum/imagor#configuration) for shared server and libvips flags, including `-vips-detector-probe-size` (default `400`).
+The table below lists `imagorvision` flags and environment variables. See the [imagor configuration reference](https://github.com/cshum/imagor#configuration) for shared server and libvips flags, including `-vips-detector-probe-size` (default `400`).
 
 | Flag | Env var | Default | Description |
 |---|---|---|---|
-| `-vision-face-detector` | `VISION_FACE_DETECTOR` | `true` | Enable ONNX YuNet face detection. Disable with `-vision-face-detector=false` (use `=` on the CLI for Go boolean flags) or `VISION_FACE_DETECTOR=false`. |
-| `-vision-face-model` | `VISION_FACE_MODEL` | `""` | Custom YuNet ONNX file path. Used when face detection is enabled (defaults to embedded YuNet; ignored when face detection is disabled). |
+| `-vision-disable-face-detector` | `VISION_DISABLE_FACE_DETECTOR` | `false` | Disable ONNX YuNet face detection. |
+| `-vision-face-model` | `VISION_FACE_MODEL` | `""` | Custom YuNet ONNX file path. Defaults to the embedded YuNet model unless face detection is disabled. |
 | `-vision-face-score-threshold` | `VISION_FACE_SCORE_THRESHOLD` | `0.6` | Minimum face confidence score in `[0, 1]`. |
 | `-vision-face-iou-threshold` | `VISION_FACE_IOU_THRESHOLD` | `0.3` | Face NMS IoU threshold in `[0, 1]`. |
 | `-vision-object-model` | `VISION_OBJECT_MODEL` | `""` | Path to an ONNX object detection model. |
@@ -125,8 +127,8 @@ Flags specific to `imagorvision` and their environment variables are listed belo
 
 ## Guides
 
-- [ONNX models guide](docs/models.md): supported architectures, custom labels, class filtering, and probe sizing.
-- [Build from source and Go library guide](docs/development.md): local builds, Go API usage, custom `Model` implementations, and tests.
+- Read the [ONNX models guide](docs/models.md) for supported architectures, custom labels, class filtering, and probe sizing.
+- Read the [build from source and Go library guide](docs/development.md) for local builds, Go API usage, custom `Model` implementations, and tests.
 
 ## License
 

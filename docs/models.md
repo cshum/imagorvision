@@ -4,7 +4,7 @@
 
 ## Embedded YuNet face detector
 
-Face detection is enabled by default and uses the embedded 227 KB `models/face_detection_yunet_2023mar.onnx` model. No external file download is needed. To disable face detection, pass `-vision-face-detector=false` (use `=` on the CLI for Go boolean flags) or set `VISION_FACE_DETECTOR=false`.
+Face detection is enabled by default and uses the embedded 227 KB `models/face_detection_yunet_2023mar.onnx` model, so no external download is needed. To disable face detection, pass `-vision-disable-face-detector` or set `VISION_DISABLE_FACE_DETECTOR=1`.
 
 To load a different YuNet export, pass `-vision-face-model /path/to/yunet.onnx`. If you disable face detection, `imagorvision` ignores `-vision-face-model`. Adjust sensitivity with `-vision-face-score-threshold` (default `0.6`) and `-vision-face-iou-threshold` (default `0.3`).
 
@@ -23,11 +23,11 @@ Pass `-vision-object-model /path/to/model.onnx` to enable object detection. With
 
 ### Dynamic-shape YOLOX exports
 
-Static YOLOX exports (such as `[1, 3549, 85]` at `416x416` or `[1, 8400, 85]` at `640x640`) auto-detect cleanly. If your YOLOX export uses a dynamic output proposal dimension (such as `[1, -1, 85]` or `[1, -1, -1]`), pass `-vision-object-type yolox` explicitly so `imagorvision` runs YOLOX BGR preprocessing before inference.
+Static YOLOX exports (such as `[1, 3549, 85]` at `416x416` or `[1, 8400, 85]` at `640x640`) auto-detect without extra flags. If your YOLOX export uses a dynamic output proposal dimension (such as `[1, -1, 85]` or `[1, -1, -1]`), pass `-vision-object-type yolox` so `imagorvision` runs YOLOX BGR preprocessing before inference.
 
 ## Custom labels and class filtering
 
-By default, class IDs map to the 80 COCO labels (`person`, `bicycle`, `car`, through `toothbrush`). Pass `-vision-face-detector=false` to disable the embedded face detector when you want object-only detections.
+By default, class IDs map to the 80 COCO labels (`person`, `bicycle`, `car`, through `toothbrush`). Pass `-vision-disable-face-detector` or set `VISION_DISABLE_FACE_DETECTOR=1` when you want object-only detections.
 
 To use custom classes (such as a license plate, logo, or product model), pass a plain text file with one class name per line:
 
@@ -36,7 +36,7 @@ docker run -p 8000:8000 \
   -v /path/to/models:/models:ro \
   shumc/imagorvision \
   -imagor-unsafe \
-  -vision-face-detector=false \
+  -vision-disable-face-detector \
   -vision-object-model /models/custom.onnx \
   -vision-object-labels /models/labels.txt
 ```
@@ -48,7 +48,7 @@ docker run -p 8000:8000 \
   -v /path/to/models:/models:ro \
   shumc/imagorvision \
   -imagor-unsafe \
-  -vision-face-detector=false \
+  -vision-disable-face-detector \
   -vision-object-model /models/yolo11n.onnx \
   -vision-object-classes person,dog,cat
 ```
@@ -56,5 +56,5 @@ docker run -p 8000:8000 \
 ## Probe size, caching, and threading
 
 - **Probe size.** `imagor` downscales source images to `-vips-detector-probe-size` (default `400`) before calling detectors. Raise `-vips-detector-probe-size 640` when running `640x640` object detectors so small objects are not lost before inference.
-- **Caching.** Set `-vision-cache-size 500` (and optionally `-vision-cache-ttl 1h`) when the same source image paths are requested at multiple crop sizes. `draw_detections()` bypasses the cache.
+- **Caching.** Set `-vision-cache-size 500` (and optionally `-vision-cache-ttl 1h`) when the same source image paths are requested at multiple crop sizes. `draw_detections()`, `redact()`, and `redact_oval()` bypass the cache.
 - **Threading.** `-vision-threads` defaults to `1` per session so concurrent imagor requests do not oversubscribe CPU cores. Increase it only if request concurrency is low and you want lower single-request latency.
