@@ -58,8 +58,9 @@ func WithEmbedOutputName(name string) EmbedOption {
 	}
 }
 
-// EmbedModel implements AnnotatorModel and ModelConfigurator for single-input
-// ONNX image embedding models (such as CLIP vision encoders, SigLIP, and DINOv2).
+// EmbedModel implements AnnotatorModel, ModelConfigurator, and
+// imagor.MetadataAnnotatorMaxSide for single-input ONNX image embedding models
+// (such as CLIP vision encoders, SigLIP, and DINOv2).
 type EmbedModel struct {
 	imageModelConfig
 	normalize bool
@@ -84,6 +85,12 @@ func NewEmbedModel(opts ...EmbedOption) *EmbedModel {
 // embedding output tensor.
 func (m *EmbedModel) Configure(info SessionInfo) error {
 	return m.configure("imagorvision: embed", info, embedPreferredOutputs)
+}
+
+// MaxSide implements imagor.MetadataAnnotatorMaxSide by requesting 3x the
+// effective input size on the long side, or 0 if it overflows int.
+func (m *EmbedModel) MaxSide() int {
+	return m.maxSide()
 }
 
 // OutputNames returns the ONNX output tensor name fetched during inference.

@@ -71,11 +71,9 @@ func (c *imageModelConfig) effectiveInputSize() int {
 	return defaultAnnotatorInputSize
 }
 
-// MaxSide returns the longest image side in pixels needed before preprocessing
-// (3x the effective input size, or 0 if it overflows int).
-func (c *imageModelConfig) MaxSide() int {
+func (c *imageModelConfig) maxSide() int {
 	size := c.effectiveInputSize()
-	if size <= 0 || size > math.MaxInt/annotatorMaxSideFactor {
+	if size > math.MaxInt/annotatorMaxSideFactor {
 		return 0
 	}
 	return size * annotatorMaxSideFactor

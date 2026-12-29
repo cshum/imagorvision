@@ -131,8 +131,9 @@ func WithClassifyOutputName(name string) ClassifyOption {
 	}
 }
 
-// ClassifyModel implements AnnotatorModel and ModelConfigurator for single-input
-// ONNX image classification models.
+// ClassifyModel implements AnnotatorModel, ModelConfigurator, and
+// imagor.MetadataAnnotatorMaxSide for single-input ONNX image classification
+// models.
 type ClassifyModel struct {
 	imageModelConfig
 	activation        ClassifyActivation
@@ -157,6 +158,12 @@ func NewClassifyModel(opts ...ClassifyOption) *ClassifyModel {
 		}
 	}
 	return m
+}
+
+// MaxSide implements imagor.MetadataAnnotatorMaxSide by requesting 3x the
+// effective input size on the long side, or 0 if it overflows int.
+func (m *ClassifyModel) MaxSide() int {
+	return m.maxSide()
 }
 
 // Configure loads optional label files, validates the single image input, and

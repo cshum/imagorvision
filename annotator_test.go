@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"net/http"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -734,41 +735,57 @@ func TestAnnotatorMaxSide(t *testing.T) {
 		uncapped := NewAnnotator("uncapped", &countingAnnotatorModel{inner: NewEmbedModel()})
 		assert.Equal(t, 0, uncapped.MaxSide())
 
+		negative := NewAnnotator("negative", &customMaxSideModel{
+			AnnotatorModel: NewEmbedModel(),
+			maxSide:        -1,
+		})
+		assert.Equal(t, -1, negative.MaxSide())
+
 		assert.Equal(t, 0, NewAnnotator("nil", nil).MaxSide())
 		assert.Equal(t, 0, NewAnnotator("typed_nil", (*EmbedModel)(nil)).MaxSide())
 	})
 
-	t.Run("concurrent MaxSide with Startup and Annotate is race-free", func(t *testing.T) {
+	t.Run("concurrent MaxSide with Startup, Annotate, and Shutdown is race-free", func(t *testing.T) {
 		a := NewEmbedAnnotator("", WithModelBytes(embedBytes))
-		defer func() { require.NoError(t, a.Shutdown(context.Background())) }()
+		defer func() { assert.NoError(t, a.Shutdown(context.Background())) }()
 
-		startCh := make(chan struct{})
 		doneCh := make(chan struct{})
+		var stopOnce sync.Once
 		var wg sync.WaitGroup
+		stop := func() {
+			stopOnce.Do(func() { close(doneCh) })
+			wg.Wait()
+		}
+		defer stop()
+
+		var unexpected atomic.Int64
+		unexpected.Store(-1)
 		for range 4 {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				<-startCh
 				for {
 					select {
 					case <-doneCh:
 						return
 					default:
 						side := a.MaxSide()
-						assert.True(t, side == 672 || side == 48, "unexpected MaxSide=%d", side)
+						if side != 672 && side != 48 {
+							unexpected.CompareAndSwap(-1, int64(side))
+						}
+						runtime.Gosched()
 					}
 				}
 			}()
 		}
 
-		close(startCh)
 		require.NoError(t, a.Startup(context.Background()))
 		_, err := a.Annotate(context.Background(), "img.jpg", makeRGBBlob(16, 16, 255, 0, 0), "")
 		require.NoError(t, err)
-		close(doneCh)
-		wg.Wait()
+		require.NoError(t, a.Shutdown(context.Background()))
+		stop()
 
+		assert.Equal(t, int64(-1), unexpected.Load(), "unexpected MaxSide observed concurrently")
 		assert.Equal(t, 48, a.MaxSide())
 	})
 }
