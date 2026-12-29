@@ -13,6 +13,8 @@ import (
 	"github.com/cshum/imagorvision/ort"
 )
 
+var _ imagor.MetadataAnnotatorMaxSide = (*ClassifyModel)(nil)
+
 const (
 	defaultClassifyTopK = 5
 	maxClassifyTopK     = 1000

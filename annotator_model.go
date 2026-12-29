@@ -12,6 +12,11 @@ import (
 const (
 	defaultAnnotatorInputSize = 224
 	defaultAnnotatorInputName = "pixel_values"
+	// annotatorMaxSideFactor scales the square input size to the longest pixel
+	// side requested from imagor. A 3x factor covers aspect ratios up to 3:1
+	// (including 4:3, 3:2, 16:9, 21:9, and 3:1 panoramas) without shrinking the
+	// short side below inputSize during center-crop or stretch preprocessing.
+	annotatorMaxSideFactor = 3
 )
 
 type imageModelConfig struct {
@@ -64,6 +69,16 @@ func (c *imageModelConfig) effectiveInputSize() int {
 		return c.inputSize
 	}
 	return defaultAnnotatorInputSize
+}
+
+// MaxSide returns the longest image side in pixels needed before preprocessing
+// (3x the effective input size, or 0 if it overflows int).
+func (c *imageModelConfig) MaxSide() int {
+	size := c.effectiveInputSize()
+	if size <= 0 || size > math.MaxInt/annotatorMaxSideFactor {
+		return 0
+	}
+	return size * annotatorMaxSideFactor
 }
 
 func (c *imageModelConfig) effectiveInputName() string {

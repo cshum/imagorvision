@@ -10,6 +10,8 @@ import (
 	"github.com/cshum/imagorvision/ort"
 )
 
+var _ imagor.MetadataAnnotatorMaxSide = (*EmbedModel)(nil)
+
 var embedPreferredOutputs = []string{
 	"image_embeds",
 	"image_features",

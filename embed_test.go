@@ -378,3 +378,31 @@ func TestEmbedModelPrepareAndDecode(t *testing.T) {
 		}
 	})
 }
+
+func TestEmbedModelMaxSide(t *testing.T) {
+	assert.Equal(t, 672, NewEmbedModel().MaxSide())
+	assert.Equal(t, 1152, NewEmbedModel(WithEmbedInputSize(384)).MaxSide())
+
+	m16 := NewEmbedModel()
+	require.NoError(t, m16.Configure(SessionInfo{
+		InputNames:   []string{"pixel_values"},
+		InputShapes:  [][]int64{{1, 3, 16, 16}},
+		OutputNames:  []string{"image_embeds"},
+		OutputShapes: [][]int64{{1, 512}},
+	}))
+	assert.Equal(t, 48, m16.MaxSide())
+
+	m384 := NewEmbedModel()
+	require.NoError(t, m384.Configure(SessionInfo{
+		InputNames:   []string{"pixel_values"},
+		InputShapes:  [][]int64{{1, 3, 384, 384}},
+		OutputNames:  []string{"image_embeds"},
+		OutputShapes: [][]int64{{1, 512}},
+	}))
+	assert.Equal(t, 1152, m384.MaxSide())
+
+	assert.Equal(t, 0, NewEmbedModel(WithEmbedInputSize(math.MaxInt)).MaxSide())
+	assert.Equal(t, 0, NewEmbedModel(WithEmbedInputSize(math.MaxInt/annotatorMaxSideFactor+1)).MaxSide())
+	maxSafe := math.MaxInt / annotatorMaxSideFactor
+	assert.Equal(t, maxSafe*annotatorMaxSideFactor, NewEmbedModel(WithEmbedInputSize(maxSafe)).MaxSide())
+}

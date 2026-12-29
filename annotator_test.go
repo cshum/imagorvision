@@ -696,3 +696,79 @@ func TestAnnotatorCanonicalArgsAndFastFail(t *testing.T) {
 		assert.Equal(t, int64(1), counter.calls.Load())
 	})
 }
+
+type customMaxSideModel struct {
+	AnnotatorModel
+	maxSide int
+}
+
+func (m *customMaxSideModel) MaxSide() int {
+	return m.maxSide
+}
+
+func TestAnnotatorMaxSide(t *testing.T) {
+	embedBytes := buildTestPoolONNX("pixel_values", 16, "image_embeds", false)
+	classifyBytes := buildTestPoolONNX("pixel_values", 16, "logits", false)
+
+	t.Run("delegates to EmbedModel and ClassifyModel before and after Startup", func(t *testing.T) {
+		embedAnn := NewEmbedAnnotator("", WithModelBytes(embedBytes))
+		assert.Equal(t, 672, embedAnn.MaxSide())
+		require.NoError(t, embedAnn.Startup(context.Background()))
+		defer func() { require.NoError(t, embedAnn.Shutdown(context.Background())) }()
+		assert.Equal(t, 48, embedAnn.MaxSide())
+
+		classifyAnn := NewClassifyAnnotator("", WithModelBytes(classifyBytes))
+		assert.Equal(t, 672, classifyAnn.MaxSide())
+		require.NoError(t, classifyAnn.Startup(context.Background()))
+		defer func() { require.NoError(t, classifyAnn.Shutdown(context.Background())) }()
+		assert.Equal(t, 48, classifyAnn.MaxSide())
+	})
+
+	t.Run("delegates to custom MaxSide model and returns 0 when unsupported or nil", func(t *testing.T) {
+		custom := NewAnnotator("custom", &customMaxSideModel{
+			AnnotatorModel: NewEmbedModel(),
+			maxSide:        512,
+		})
+		assert.Equal(t, 512, custom.MaxSide())
+
+		uncapped := NewAnnotator("uncapped", &countingAnnotatorModel{inner: NewEmbedModel()})
+		assert.Equal(t, 0, uncapped.MaxSide())
+
+		assert.Equal(t, 0, NewAnnotator("nil", nil).MaxSide())
+		assert.Equal(t, 0, NewAnnotator("typed_nil", (*EmbedModel)(nil)).MaxSide())
+	})
+
+	t.Run("concurrent MaxSide with Startup and Annotate is race-free", func(t *testing.T) {
+		a := NewEmbedAnnotator("", WithModelBytes(embedBytes))
+		defer func() { require.NoError(t, a.Shutdown(context.Background())) }()
+
+		startCh := make(chan struct{})
+		doneCh := make(chan struct{})
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-startCh
+				for {
+					select {
+					case <-doneCh:
+						return
+					default:
+						side := a.MaxSide()
+						assert.True(t, side == 672 || side == 48, "unexpected MaxSide=%d", side)
+					}
+				}
+			}()
+		}
+
+		close(startCh)
+		require.NoError(t, a.Startup(context.Background()))
+		_, err := a.Annotate(context.Background(), "img.jpg", makeRGBBlob(16, 16, 255, 0, 0), "")
+		require.NoError(t, err)
+		close(doneCh)
+		wg.Wait()
+
+		assert.Equal(t, 48, a.MaxSide())
+	})
+}

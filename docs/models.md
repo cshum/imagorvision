@@ -82,6 +82,6 @@ Pass `-vision-classify-model /path/to/model.onnx` to enable `filters:classify([t
 
 ## Probe size, caching, and threading
 
-- **Probe size.** `imagor` downscales source images to `-vips-detector-probe-size` (default `400`) before calling detectors. Raise `-vips-detector-probe-size 640` when running `640x640` object detectors so small objects are not lost before inference. Metadata annotators receive the processed `/meta` image pixels directly.
+- **Probe size.** `imagor` downscales source images to `-vips-detector-probe-size` (default `400`) before calling detectors. Raise `-vips-detector-probe-size 640` when running `640x640` object detectors so small objects are not lost before inference. `EmbedModel` and `ClassifyModel` implement `imagor.MetadataAnnotatorMaxSide` and request `3x` the model input size on the long side, so libvips downscales large `/meta` images before pixel export and never upscales smaller ones.
 - **Caching.** Set `-vision-cache-size 500` (and optionally `-vision-cache-ttl 1h`) to cache detector and annotator results. Detectors key on `imagePath`, and `draw_detections()`, `redact()`, and `redact_oval()` bypass the cache. Annotators key on a SHA-256 hash of the processed pixel buffer, image dimensions, and filter arguments, so different crops or `classify(k)` arguments never collide.
 - **Threading.** `-vision-threads` defaults to `1` per session so concurrent imagor requests do not oversubscribe CPU cores. Increase it only if request concurrency is low and you want lower single-request latency.
