@@ -16,7 +16,10 @@ import (
 	"go.uber.org/zap"
 )
 
-var _ imagor.MetadataAnnotator = (*Annotator)(nil)
+var (
+	_ imagor.MetadataAnnotator        = (*Annotator)(nil)
+	_ imagor.MetadataAnnotatorMaxSide = (*Annotator)(nil)
+)
 
 // AnnotatorModel defines the pure Go preprocessing and postprocessing logic for
 // an ONNX metadata annotation model, separated from cgo session management in
@@ -77,6 +80,21 @@ func NewClassifyAnnotator(modelPath string, opts ...Option) *Annotator {
 // Name returns the filter name handled by this Annotator.
 func (a *Annotator) Name() string {
 	return a.name
+}
+
+// MaxSide implements imagor.MetadataAnnotatorMaxSide. It delegates to the
+// underlying AnnotatorModel if it implements imagor.MetadataAnnotatorMaxSide
+// (such as EmbedModel and ClassifyModel), and returns 0 (full size) otherwise.
+func (a *Annotator) MaxSide() int {
+	a.runner.mu.RLock()
+	defer a.runner.mu.RUnlock()
+	if isNilInterface(a.model) {
+		return 0
+	}
+	if s, ok := a.model.(imagor.MetadataAnnotatorMaxSide); ok {
+		return s.MaxSide()
+	}
+	return 0
 }
 
 // Startup initializes the ONNX Runtime session and optional content-hashed

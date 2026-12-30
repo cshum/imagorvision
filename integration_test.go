@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 
 	"github.com/cshum/imagor"
@@ -25,22 +26,65 @@ func testDataDir() string {
 	return filepath.Join(filepath.Dir(file), "testdata")
 }
 
+type recordingAnnotator struct {
+	*Annotator
+	mu        sync.Mutex
+	lastW     int
+	lastH     int
+	lastOrigW int
+	lastOrigH int
+}
+
+func (r *recordingAnnotator) Annotate(ctx context.Context, imagePath string, blob *imagor.Blob, args string) (any, error) {
+	if blob != nil {
+		_, w, h, _, ok := blob.Memory()
+		origW, origH, origOK := blob.OriginalSize()
+		r.mu.Lock()
+		if ok {
+			r.lastW, r.lastH = w, h
+		}
+		if origOK {
+			r.lastOrigW, r.lastOrigH = origW, origH
+		}
+		r.mu.Unlock()
+	}
+	return r.Annotator.Annotate(ctx, imagePath, blob, args)
+}
+
+func (r *recordingAnnotator) lastSizes() (w, h, origW, origH int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lastW, r.lastH, r.lastOrigW, r.lastOrigH
+}
+
 func TestIntegrationImagorPipeline(t *testing.T) {
 	embedBytes := buildTestPoolONNX("pixel_values", 16, "image_embeds", false)
 	classifyBytes := buildTestPoolONNX("pixel_values", 16, "logits", false)
 
 	detector := NewYuNetDetector(WithThreads(1))
-	embedAnnotator := NewEmbedAnnotator("", WithModelBytes(embedBytes), WithThreads(1))
-	classifyAnnotator := NewAnnotator(
-		"classify",
-		NewClassifyModel(WithClassifyLabels([]string{"red", "green", "blue"})),
-		WithModelBytes(classifyBytes),
-		WithThreads(1),
-	)
+	embedAnnotator := &recordingAnnotator{
+		Annotator: NewEmbedAnnotator("", WithModelBytes(embedBytes), WithThreads(1)),
+	}
+	classifyAnnotator := &recordingAnnotator{
+		Annotator: NewAnnotator(
+			"classify",
+			NewClassifyModel(WithClassifyLabels([]string{"red", "green", "blue"})),
+			WithModelBytes(classifyBytes),
+			WithThreads(1),
+		),
+	}
+	fullresAnnotator := &recordingAnnotator{
+		Annotator: NewAnnotator(
+			"fullres",
+			&countingAnnotatorModel{inner: NewEmbedModel()},
+			WithModelBytes(embedBytes),
+			WithThreads(1),
+		),
+	}
 
 	proc := vipsprocessor.NewProcessor(
 		vipsprocessor.WithDetector(detector),
-		vipsprocessor.WithMetadataAnnotators(embedAnnotator, classifyAnnotator),
+		vipsprocessor.WithMetadataAnnotators(embedAnnotator, classifyAnnotator, fullresAnnotator),
 	)
 	app := imagor.New(
 		imagor.WithLoaders(filestorage.New(testDataDir())),
@@ -115,6 +159,8 @@ func TestIntegrationImagorPipeline(t *testing.T) {
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 
 		var meta struct {
+			Width       int `json:"width"`
+			Height      int `json:"height"`
 			Annotations struct {
 				Embed    *EmbedResult         `json:"embed"`
 				Classify []ClassifyPrediction `json:"classify"`
@@ -125,6 +171,20 @@ func TestIntegrationImagorPipeline(t *testing.T) {
 			} `json:"filters"`
 		}
 		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &meta))
+		assert.Equal(t, 2000, meta.Width)
+		assert.Equal(t, 2950, meta.Height)
+
+		assert.Equal(t, 48, embedAnnotator.MaxSide())
+		assert.Equal(t, 48, classifyAnnotator.MaxSide())
+
+		for _, rec := range []*recordingAnnotator{embedAnnotator, classifyAnnotator} {
+			gotW, gotH, origW, origH := rec.lastSizes()
+			assert.Equal(t, 48, max(gotW, gotH), "annotator=%s got=%dx%d", rec.Name(), gotW, gotH)
+			assert.Positive(t, gotW)
+			assert.Positive(t, gotH)
+			assert.Equal(t, meta.Width, origW, "annotator=%s", rec.Name())
+			assert.Equal(t, meta.Height, origH, "annotator=%s", rec.Name())
+		}
 
 		require.NotNil(t, meta.Annotations.Embed)
 		assert.Equal(t, 3, meta.Annotations.Embed.Dimensions)
@@ -147,6 +207,39 @@ func TestIntegrationImagorPipeline(t *testing.T) {
 		assert.True(t, meta.Filters[0].Processed)
 		assert.Equal(t, "classify", meta.Filters[1].Name)
 		assert.True(t, meta.Filters[1].Processed)
+	})
+
+	t.Run("meta/filters:embed():fullres()/people.jpg passes full resolution when any annotator is uncapped", func(t *testing.T) {
+		assert.Equal(t, 48, embedAnnotator.MaxSide())
+		assert.Equal(t, 0, fullresAnnotator.MaxSide())
+
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/unsafe/meta/filters:embed():fullres()/people.jpg", nil)
+		app.ServeHTTP(w, req)
+
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+		var meta struct {
+			Width       int `json:"width"`
+			Height      int `json:"height"`
+			Annotations struct {
+				Embed   *EmbedResult `json:"embed"`
+				Fullres *EmbedResult `json:"fullres"`
+			} `json:"annotations"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &meta))
+		assert.Equal(t, 2000, meta.Width)
+		assert.Equal(t, 2950, meta.Height)
+		require.NotNil(t, meta.Annotations.Embed)
+		require.NotNil(t, meta.Annotations.Fullres)
+
+		for _, rec := range []*recordingAnnotator{embedAnnotator, fullresAnnotator} {
+			gotW, gotH, origW, origH := rec.lastSizes()
+			assert.Equal(t, 2000, gotW, "annotator=%s", rec.Name())
+			assert.Equal(t, 2950, gotH, "annotator=%s", rec.Name())
+			assert.Equal(t, 2000, origW, "annotator=%s", rec.Name())
+			assert.Equal(t, 2950, origH, "annotator=%s", rec.Name())
+		}
 	})
 
 	t.Run("invalid annotator args return HTTP 400", func(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"net/http"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -694,5 +695,97 @@ func TestAnnotatorCanonicalArgsAndFastFail(t *testing.T) {
 		assert.Equal(t, v1, v2)
 		assert.Equal(t, int64(1), counter.prepareCalls.Load())
 		assert.Equal(t, int64(1), counter.calls.Load())
+	})
+}
+
+type customMaxSideModel struct {
+	AnnotatorModel
+	maxSide int
+}
+
+func (m *customMaxSideModel) MaxSide() int {
+	return m.maxSide
+}
+
+func TestAnnotatorMaxSide(t *testing.T) {
+	embedBytes := buildTestPoolONNX("pixel_values", 16, "image_embeds", false)
+	classifyBytes := buildTestPoolONNX("pixel_values", 16, "logits", false)
+
+	t.Run("delegates to EmbedModel and ClassifyModel before and after Startup", func(t *testing.T) {
+		embedAnn := NewEmbedAnnotator("", WithModelBytes(embedBytes))
+		assert.Equal(t, 672, embedAnn.MaxSide())
+		require.NoError(t, embedAnn.Startup(context.Background()))
+		defer func() { require.NoError(t, embedAnn.Shutdown(context.Background())) }()
+		assert.Equal(t, 48, embedAnn.MaxSide())
+
+		classifyAnn := NewClassifyAnnotator("", WithModelBytes(classifyBytes))
+		assert.Equal(t, 672, classifyAnn.MaxSide())
+		require.NoError(t, classifyAnn.Startup(context.Background()))
+		defer func() { require.NoError(t, classifyAnn.Shutdown(context.Background())) }()
+		assert.Equal(t, 48, classifyAnn.MaxSide())
+	})
+
+	t.Run("delegates to custom MaxSide model and returns 0 when unsupported or nil", func(t *testing.T) {
+		custom := NewAnnotator("custom", &customMaxSideModel{
+			AnnotatorModel: NewEmbedModel(),
+			maxSide:        512,
+		})
+		assert.Equal(t, 512, custom.MaxSide())
+
+		uncapped := NewAnnotator("uncapped", &countingAnnotatorModel{inner: NewEmbedModel()})
+		assert.Equal(t, 0, uncapped.MaxSide())
+
+		negative := NewAnnotator("negative", &customMaxSideModel{
+			AnnotatorModel: NewEmbedModel(),
+			maxSide:        -1,
+		})
+		assert.Equal(t, -1, negative.MaxSide())
+
+		assert.Equal(t, 0, NewAnnotator("nil", nil).MaxSide())
+		assert.Equal(t, 0, NewAnnotator("typed_nil", (*EmbedModel)(nil)).MaxSide())
+	})
+
+	t.Run("concurrent MaxSide with Startup, Annotate, and Shutdown is race-free", func(t *testing.T) {
+		a := NewEmbedAnnotator("", WithModelBytes(embedBytes))
+		defer func() { assert.NoError(t, a.Shutdown(context.Background())) }()
+
+		doneCh := make(chan struct{})
+		var stopOnce sync.Once
+		var wg sync.WaitGroup
+		stop := func() {
+			stopOnce.Do(func() { close(doneCh) })
+			wg.Wait()
+		}
+		defer stop()
+
+		var unexpected atomic.Int64
+		unexpected.Store(-1)
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-doneCh:
+						return
+					default:
+						side := a.MaxSide()
+						if side != 672 && side != 48 {
+							unexpected.CompareAndSwap(-1, int64(side))
+						}
+						runtime.Gosched()
+					}
+				}
+			}()
+		}
+
+		require.NoError(t, a.Startup(context.Background()))
+		_, err := a.Annotate(context.Background(), "img.jpg", makeRGBBlob(16, 16, 255, 0, 0), "")
+		require.NoError(t, err)
+		require.NoError(t, a.Shutdown(context.Background()))
+		stop()
+
+		assert.Equal(t, int64(-1), unexpected.Load(), "unexpected MaxSide observed concurrently")
+		assert.Equal(t, 48, a.MaxSide())
 	})
 }

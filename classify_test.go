@@ -310,3 +310,28 @@ func TestClassifyModelDecode(t *testing.T) {
 		assert.Equal(t, maxClassifyTopK, m2.topK)
 	})
 }
+
+func TestClassifyModelMaxSide(t *testing.T) {
+	assert.Equal(t, 672, NewClassifyModel().MaxSide())
+	assert.Equal(t, 1152, NewClassifyModel(WithClassifyInputSize(384)).MaxSide())
+
+	m16 := NewClassifyModel()
+	require.NoError(t, m16.Configure(SessionInfo{
+		InputNames:   []string{"pixel_values"},
+		InputShapes:  [][]int64{{1, 3, 16, 16}},
+		OutputNames:  []string{"logits"},
+		OutputShapes: [][]int64{{1, 10}},
+	}))
+	assert.Equal(t, 48, m16.MaxSide())
+
+	m384 := NewClassifyModel()
+	require.NoError(t, m384.Configure(SessionInfo{
+		InputNames:   []string{"pixel_values"},
+		InputShapes:  [][]int64{{1, 3, 384, 384}},
+		OutputNames:  []string{"logits"},
+		OutputShapes: [][]int64{{1, 10}},
+	}))
+	assert.Equal(t, 1152, m384.MaxSide())
+
+	assert.Equal(t, 0, NewClassifyModel(WithClassifyInputSize(math.MaxInt)).MaxSide())
+}
